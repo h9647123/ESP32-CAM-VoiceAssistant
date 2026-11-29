@@ -88,7 +88,18 @@ X\cdot Y≈“正确”)"
 X·Y，X\cdot Y，√3
 繁體：體學數電溫氣態
 離子、濃度、鹽酸、氫氧化鈉
-上下一行中文应完整)"
+上下一行中文应完整)"    ,R"(\mathbb R = \mathbb{R}
+\mathbb N, \mathbb Z, \mathbb Q
+sin60° = sin60^{\circ}
+幕布：笔画完整
+*communicate with them about*
+正常 English 字形保持一致)"
+
+    ,R"(\lg 100=2, \log 10, \ln e
+\frac{M}{N}=\frac{W+M}{N+1}
+\frac{m}{n}, \frac{AB}{CD}
+b^2-4ac, \mathbb R
+中文和分数笔画完整)"
   };
   return page>=1 && page<=sizeof(samples)/sizeof(samples[0])?samples[page-1]:nullptr;
 }

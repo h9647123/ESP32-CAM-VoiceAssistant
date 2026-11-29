@@ -97,7 +97,7 @@ int main(int argc,char**argv){
   assert(d.action('C',true,false)==A::Cancel);assert(d.action('B',true,false)==(video?A::Cancel:A::Hide));
   assert(d.action('A',false,true)==A::Cancel);assert(d.action('A',true,true)==A::Cancel);
   assert(d.action('A',false,false)==A::Waiting);assert(d.action('B',false,true)==A::Waiting);
-  if(video)assert(d.action('A',true,false)==A::Confirm);else {assert(d.action('A',true,false)==A::Advance);assert(d.finalConfirm);assert(d.action('A',true,false)==A::Waiting);assert(d.action('B',true,false)==A::Confirm);}assert(d.active); // caller must verify SD and locked target
+  assert(d.action('A',true,false)==A::Advance);assert(d.finalConfirm);assert(d.action('A',true,false)==A::Waiting);assert(d.action('B',true,false)==A::Confirm);assert(d.active); // caller must verify SD and locked target
   d.clear();assert(!d.active);assert(d.action('A',true,false)==A::Waiting);
  }
  for(const char* p:{"/photo/../a.jpg","/photo/a/b.jpg","/photo/a\\b.jpg","/photo/a.avi","/video/a.avi","/photo/.jpg","/photo/"})assert(!d.begin(false,0,p));

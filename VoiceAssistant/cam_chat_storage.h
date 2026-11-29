@@ -39,10 +39,12 @@ static bool chatStorageReady() {
   chatTfBoundIdentity=identity;if(!chatHistoryUnsaved)chatStorageNotice=false;return true;
 }
 
-// Keep a last-good file across replacement. A failed/new partial .tmp is never loaded.
+// A missing main file may be an intentional PC deletion. Never resurrect .bak
+// implicitly. If a pending .tmp also exists, keep all files and refuse saving;
+// recovery requires explicitly restoring the desired .bak using a computer.
 static bool chatRecoverFile(fs::FS& store,const String& path) {
   const String backup=path+".bak";
-  return store.exists(path) || !store.exists(backup) || store.rename(backup,path);
+  return store.exists(path) || !store.exists(backup) || !store.exists(path+".tmp");
 }
 static bool chatCommitFile(fs::FS& store,const String& path) {
   const String backup=path+".bak",temp=path+".tmp";

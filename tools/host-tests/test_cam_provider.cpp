@@ -1,4 +1,5 @@
 #include "Arduino.h"
+using PsramString=String;
 #include "iat_endpoint.h"
 #include <vector>
 #include <cassert>

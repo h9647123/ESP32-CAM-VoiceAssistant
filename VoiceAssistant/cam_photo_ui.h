@@ -89,7 +89,7 @@ static void camClosePhotoUi(bool toMenu) {
 static void camOpenPreview() {
   // Local camera work owns no network socket. Do not wait for a background
   // TLS health probe to time out before presenting the preview.
-  cancelServiceProbe();
+  if(!camAcquireModelTransport()) {setState(AppState::Error,lastError);return;}
   camVideoNotice="";
   if (!buttonEvents) { setState(AppState::Error, "Button sampler unavailable"); return; }
   if (recording || stoppingRecording || asrSessionActive || asrConnected || composingQuestion) return;
@@ -108,7 +108,7 @@ static void camOpenPreview() {
   ++buttonUiGeneration;
   camPhotoStage = CamPhotoStage::Preview;
   uiPage = UiPage::CameraView;
-  camPreviewLastAt = 0;
+  camPreviewLastAt = 0;camPreviewLuma=-1;camPreviewLumaAt=0;
   camFpsWindowAt = camFpsWindowFrames = camFpsTenths = 0;
   Serial.println("[CAM-UI] preview opened");
   camDrawPhotoView(nullptr, 0, 0, 0);
@@ -132,6 +132,7 @@ static void camPreviewTick() {
   }
   camera_fb_t* frame = esp_camera_fb_get();
   if (frame) {
+    if(millis()-camPreviewLumaAt>=1000 || camPreviewLuma<0) {camPreviewLuma=camJpegLuma(frame);camPreviewLumaAt=millis();}
     camDrawPhotoView(frame->buf, frame->len, frame->width, frame->height);
     esp_camera_fb_return(frame); camPreviewFrames++;
     const uint32_t now = millis();

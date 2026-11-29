@@ -92,6 +92,7 @@ static void camVideoLeave() {
 }
 static void camVideoStart() {
   if(!camPhotoOnly || camPhotoStage!=CamPhotoStage::Preview || !camSdReady)return;
+  if(!initMic()){camVideoNotice=uiText("录音初始化失败，请重试","Microphone initialization failed; retry","Microphone initialization failed; retry");return;}
   const uint32_t initStarted=millis();
   cancelServiceProbe(); // Local recording does not need the network transport.
   camRefreshSdUsage(!camSdUsageValid);
@@ -229,6 +230,11 @@ static void camVideoTick() {
     if(camVideoLastFrame && millis()-camVideoLastFrame<interval)return;
     camVideoLastFrame=millis();camera_fb_t* frame=esp_camera_fb_get();
     if(!frame) {camVideoStop();camVideoNotice=uiText("采集失败，已结束录像","Capture failed; stopped","Capture failed; stopped");return;}
+    if(frame->width!=camVideoWidth || frame->height!=camVideoHeight) {
+      esp_camera_fb_return(frame);
+      if(millis()-camVideoStarted>2000){camVideoStop();camVideoNotice=uiText("相机分辨率未稳定，请重试","Camera resolution not ready; retry","Camera resolution not ready; retry");}
+      return;
+    }
     uint8_t chunk[8];memcpy(chunk,"00dc",4);aviPut32(chunk+4,frame->len);
     bool ok=frame->format==PIXFORMAT_JPEG && frame->width==camVideoWidth && frame->height==camVideoHeight && frame->len<=CAM_JPEG_MAX_BYTES;
     ok=ok && camVideoFile.write(chunk,8)==8 && camVideoFile.write(frame->buf,frame->len)==frame->len;

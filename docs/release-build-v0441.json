@@ -1,0 +1,14 @@
+{
+  "version": "v0.4.41-cam",
+  "application_bytes": 2980992,
+  "application_sha256": "99d2b298f3d381ca8835eaf859d5b0a93bca66701eccbc8982ff8f2c158fb152",
+  "fqbn": "esp32:esp32:esp32s3:PartitionScheme=huge_app,PSRAM=opi,FlashSize=16M,USBMode=default,CDCOnBoot=default",
+  "core": "3.3.8",
+  "config": "config.h.example, blank credentials, developer LAN defaults removed",
+  "compiled": true,
+  "public_binary_flashed": false,
+  "same_version_device_config_binary_flashed_and_readback_verified": true,
+  "host_test_groups": 3,
+  "source_headers_matched": 71,
+  "source_functions_matched": 402
+}

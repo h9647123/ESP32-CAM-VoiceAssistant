@@ -1,0 +1,20 @@
+{
+  "usb_regression": "passed",
+  "auth_serial_history_boundary": "passed",
+  "marquee_chinese_english_mixed": "passed",
+  "public_template": "credentials empty; developer LAN endpoint removed",
+  "device_evidence": {
+    "same_version_device_config_build": true,
+    "app_readback_matches": true,
+    "system_footer_samples": 129,
+    "system_footer_loop_pixels": 280,
+    "wraps": 3,
+    "max_sample_lag_pixels": 1,
+    "physical_panel_frame_rate_measured": false
+  },
+  "not_tested": [
+    "real TF file edit/delete",
+    "browser Digest login acceptance",
+    "live human speech and uncontrolled poor network"
+  ]
+}

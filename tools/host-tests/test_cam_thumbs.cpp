@@ -1,4 +1,5 @@
 #include "Arduino.h"
+#include "cam_history_io.h"
 #include "cam_chat_thumb_policy.h"
 #include "cam_rich_state.h"
 #include <vector>

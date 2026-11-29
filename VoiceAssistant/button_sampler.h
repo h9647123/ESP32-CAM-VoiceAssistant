@@ -8,6 +8,7 @@ static void buttonSampler(void*) {
       const bool wasPressed = buttons[i]->pressed;
       buttons[i]->poll(click, held, repeat, released);
       if (!wasPressed && buttons[i]->pressed) pressGeneration[i] = buttonUiGeneration.load();
+      if (released) ++buttonReleases[i];
       if (click) ++buttonClicks[i];
       const uint8_t flags = (click ? 1 : 0) | (held ? 2 : 0) |
           (repeat ? 4 : 0) | (released ? 8 : 0);

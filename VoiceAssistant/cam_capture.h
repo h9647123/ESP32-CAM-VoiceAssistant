@@ -3,12 +3,14 @@
 #include <ArduinoJson.h>
 #include <SD_MMC.h>
 #include <esp_camera.h>
+#include <img_converters.h>
 #include <esp_heap_caps.h>
 #include <driver/gpio.h>
 #include <driver/ledc.h>
 #include <time.h>
 #include "cam_board.h"
 #include "cam_photo_order.h"
+static bool camWaitForLocalCamera(String& error);
 
 struct CamPhoto {
   uint8_t* jpeg = nullptr;
@@ -195,8 +197,30 @@ static CamPhotoKey camReadMediaKey(const String& path,int64_t legacyTime=0) {
     {key.order=order;key.epoch=camValidPhotoTime(epoch)?epoch:0;}
   meta.close();return key;
 }
+// A per-card watermark avoids re-reading every media sidecar on each boot.
+// Missing or invalid checkpoints retain the legacy scan fallback.
+static bool camLoadMediaSequence() {
+  for(const char* path:{"/.cam-sequence"}) {
+    File f=SD_MMC.open(path,FILE_READ);uint8_t data[20];const bool read=f && f.size()==sizeof(data) && f.read(data,sizeof(data))==sizeof(data);f.close();
+    uint64_t value=0,inverse=0;if(read){memcpy(&value,data+4,8);memcpy(&inverse,data+12,8);}
+    if(read && !memcmp(data,"CMS1",4) && value==~inverse){camPhotoSequence=max(camPhotoSequence,value);return true;}
+  }
+  return false;
+}
+static bool camStoreMediaSequence() {
+  if(!camSdReady)return false;
+  uint8_t data[20];memcpy(data,"CMS1",4);memcpy(data+4,&camPhotoSequence,8);const uint64_t inverse=~camPhotoSequence;memcpy(data+12,&inverse,8);
+  const char* temp="/.cam-sequence.tmp";File f=SD_MMC.open(temp,FILE_WRITE);
+  const bool written=f && f.write(data,sizeof(data))==sizeof(data);if(f){f.flush();f.close();}if(!written)return false;
+  // Only these owned checkpoint files are replaced; media and history are untouched.
+  if(SD_MMC.exists("/.cam-sequence")) {
+    if(SD_MMC.exists("/.cam-sequence.bak") && !SD_MMC.remove("/.cam-sequence.bak"))return false;
+    if(!SD_MMC.rename("/.cam-sequence","/.cam-sequence.bak"))return false;
+  }
+  return SD_MMC.rename(temp,"/.cam-sequence");
+}
 static void camWriteMediaKey(const String& path,int64_t epoch) {
-  camMediaChanged(path);
+  camStoreMediaSequence();camMediaChanged(path);
   File meta=SD_MMC.open(path+".meta",FILE_WRITE);
   const bool ok=meta && meta.write((const uint8_t*)"CAM1",4)==4 &&
     meta.write((const uint8_t*)&camPhotoSequence,8)==8 && meta.write((const uint8_t*)&epoch,8)==8;
@@ -205,6 +229,7 @@ static void camWriteMediaKey(const String& path,int64_t epoch) {
 static void camPrepareMediaSequence() {
   if(!camPhotoSequenceReady) {
     Preferences p;if(p.begin("cam_media",true)){camPhotoSequence=p.getULong64("seq",0);p.end();}
+    if(camLoadMediaSequence()){camPhotoSequenceReady=true;return;}
     for(const char* directory:{"/photo","/video"}) {
       File dir=SD_MMC.open(directory);
       for(File f=dir.openNextFile();f;f=dir.openNextFile()){
@@ -213,7 +238,7 @@ static void camPrepareMediaSequence() {
         f.close();yield();
       }dir.close();
     }
-    camPhotoSequenceReady=true;
+    camPhotoSequenceReady=true;camStoreMediaSequence();
   }
 }
 static String camNextMediaPath(const char* folder,const char* prefix,const char* extension,int64_t capturedAt) {
@@ -272,6 +297,7 @@ static bool camInitCamera(String& error) {
     camCameraReady = false;
   }
   if (camCameraReady) return true;
+  if (!camWaitForLocalCamera(error)) return false;
   if (!psramFound()) { error = "CAM requires OPI PSRAM"; return false; }
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_0;
@@ -289,9 +315,9 @@ static bool camInitCamera(String& error) {
   // Allocate a framebuffer large enough for the supported resolutions once.
   c.frame_size = camNativeFrameInit ? camFrameSize : FRAMESIZE_UXGA;
   c.jpeg_quality = 12;
-  c.fb_count = 1;
+  c.fb_count = 2;
   c.fb_location = CAMERA_FB_IN_PSRAM;
-  c.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+  c.grab_mode = CAMERA_GRAB_LATEST;
   esp_err_t result = esp_camera_init(&c);
   if (result != ESP_OK) {
     error = "Camera init 0x" + String(uint32_t(result), HEX);
@@ -310,6 +336,7 @@ static bool camInitCamera(String& error) {
     error = "Camera orientation failed";
     return false;
   }
+  sensor->set_exposure_ctrl(sensor,1);sensor->set_gain_ctrl(sensor,1);
   camCameraReady = true;
   camAllocatedFrameSize = c.frame_size;
   camPrintMemory("camera initialized");
@@ -395,8 +422,26 @@ static void camWarmup() {
   Serial.printf("[CAM-WARMUP] frames=%u/30 elapsed_ms=%lu\n", frames, (unsigned long)(millis() - started));
 }
 
+// Decode at 1/8 size in PSRAM; brightness is measured from JPEG pixels,
+// never inferred from compressed byte count or stale sensor status fields.
+static int camPreviewLuma=-1;static uint32_t camPreviewLumaAt=0;
+static int camJpegLuma(const camera_fb_t* frame) {
+  if(!frame || frame->format!=PIXFORMAT_JPEG || !frame->width || !frame->height)return -1;
+  esp_jpeg_image_cfg_t decode={};decode.indata=frame->buf;decode.indata_size=frame->len;
+  decode.out_format=JPEG_IMAGE_FORMAT_RGB888;decode.out_scale=JPG_SCALE_8X;
+  esp_jpeg_image_output_t info={};if(esp_jpeg_get_image_info(&decode,&info)!=ESP_OK || !info.output_len || info.output_len>200000)return -1;
+  auto* pixels=static_cast<uint8_t*>(heap_caps_malloc(info.output_len,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+  if(!pixels)return -1;decode.outbuf=pixels;decode.outbuf_size=info.output_len;
+  const bool ok=esp_jpeg_decode(&decode,&info)==ESP_OK;const size_t w=info.width,h=info.height;
+  uint32_t sum=0,count=0;
+  if(ok)for(size_t y=h/8;y<h-h/8;y+=3)for(size_t x=w/8;x<w-w/8;x+=3) {
+    const size_t at=(y*w+x)*3;
+    sum+=(uint32_t(pixels[at])*77+uint32_t(pixels[at+1])*150+uint32_t(pixels[at+2])*29)/256;++count;
+  }
+  heap_caps_free(pixels);return ok && count?int(sum/count):-1;
+}
 static bool camCapture(String& error, bool archive = true) {
-  error = "";
+  error = "";const uint32_t captureStarted=millis();
   camQuestionRequiresPhoto = true; // Even a failed retake must not become text-only.
   camPhoto.clear();
   const bool needsInit = !camCameraReady ||
@@ -407,19 +452,31 @@ static bool camCapture(String& error, bool archive = true) {
   if (!sensor || (changed && sensor->set_framesize(sensor, camFrameSize) != 0)) {
     error = "Camera resolution failed"; return false;
   }
-  if (sensor->set_colorbar(sensor, camColorbarEnabled ? 1 : 0) != 0) {
+  if (bool(sensor->status.colorbar)!=camColorbarEnabled && sensor->set_colorbar(sensor, camColorbarEnabled ? 1 : 0) != 0) {
     error = "Camera test-pattern setting failed"; return false;
   }
-  // Preview and shutter share the same readout. Drain only the queued frame;
-  // resolution-comparison diagnostics can use the existing cam warmup command.
-  // VGA preview -> UXGA shutter needs several fresh exposure frames. The full
-  // preview mode only discards the one queued frame and never changes readout.
-  for (int i = 0; i < (changed ? 2 : 1); ++i) {
-    camera_fb_t* stale = esp_camera_fb_get();
-    if (stale) esp_camera_fb_return(stale);
+  // Two continuously queued frames can predate the new resolution. Drain
+  // them, then allow AE/AGC to converge before accepting a resized still.
+  for(unsigned i=0;i<2;++i){auto* old=esp_camera_fb_get();if(old)esp_camera_fb_return(old);}
+  camera_fb_t* fb=nullptr;int bestLuma=-1,previous=-1;unsigned fresh=0;
+  const uint32_t settling=millis();const bool reference=camPreviewLuma>=12 && millis()-camPreviewLumaAt<6000;
+  for(unsigned attempt=0;attempt<8;++attempt) {
+    camera_fb_t* next=esp_camera_fb_get();if(!next)break;
+    if(next->width!=resolution[camFrameSize].width || next->height!=resolution[camFrameSize].height) {esp_camera_fb_return(next);continue;}
+    const int luma=camJpegLuma(next);++fresh;
+    const bool stable=previous>=0 && luma>=0 && abs(luma-previous)<=max(5,luma/10);
+    previous=luma;
+    if(!fb || luma>=bestLuma) {if(fb)esp_camera_fb_return(fb);fb=next;bestLuma=luma;}
+    else esp_camera_fb_return(next);
+    const bool brightEnough=!reference || bestLuma<0 || bestLuma*100>=camPreviewLuma*65;
+    if(fresh>=(changed||needsInit?3U:1U) && brightEnough && (!(changed||needsInit)||stable))break;
+    if(millis()-settling>=4000)break;yield();
   }
-  camera_fb_t* fb = esp_camera_fb_get();
-  if (!fb) { error = "Camera capture failed"; return false; }
+  Serial.printf("[CAM-EXPOSURE] reference=%d selected=%d fresh=%u resized=%u elapsed_ms=%lu\n",reference?camPreviewLuma:-1,bestLuma,fresh,unsigned(changed),(unsigned long)(millis()-settling));
+  if(!fb) {error="Camera capture failed";return false;}
+  if(reference && bestLuma>=0 && bestLuma*100<camPreviewLuma*55) {
+    esp_camera_fb_return(fb);error="Camera exposure not stable; retry while holding steady";return false;
+  }
   const size_t bytes = fb->len;
   const bool valid = fb->format == PIXFORMAT_JPEG && bytes >= 4 &&
       bytes <= CAM_JPEG_MAX_BYTES && fb->buf[0] == 0xff && fb->buf[1] == 0xd8 &&
@@ -428,6 +485,7 @@ static bool camCapture(String& error, bool archive = true) {
     esp_camera_fb_return(fb);
     error = "Invalid/oversized JPEG"; return false;
   }
+  const uint32_t acquiredAt=millis();
   const int64_t capturedAt = time(nullptr);
   camPhoto.capturedAtEpoch = camValidPhotoTime(capturedAt) ? capturedAt : 0;
   camPhoto.width = fb->width;
@@ -454,6 +512,7 @@ static bool camCapture(String& error, bool archive = true) {
   Serial.printf("[CAM] captured %ux%u JPEG=%u source=%s archive=%s resized=%d init=%d\n",
       camPhoto.width, camPhoto.height, unsigned(bytes), camPhoto.jpeg ? "PSRAM" : "TF",
       camPhoto.imagePath.length() ? camPhoto.imagePath.c_str() : "none", changed, needsInit);
+  Serial.printf("[CAM-CAPTURE-PERF] total_ms=%lu acquire_ms=%lu archive_ms=%lu cold=%d resized=%d\n",(unsigned long)(millis()-captureStarted),(unsigned long)(acquiredAt-captureStarted),(unsigned long)(millis()-acquiredAt),needsInit,changed);
   camPrintMemory("capture complete / framebuffer returned");
   return true;
 }

@@ -1,0 +1,15 @@
+{
+  "files_scanned": 144,
+  "public_template_credentials_blank": true,
+  "common_secret_patterns_found": 0,
+  "developer_ssid_placeholder_removed": true,
+  "developer_lan_asr_default_removed": true,
+  "excluded": [
+    "config.h",
+    "NVS",
+    "Flash backups",
+    "personal logs",
+    "photos",
+    "recordings"
+  ]
+}

@@ -90,7 +90,7 @@ static bool latexDisplayToken(const char* text, size_t length, size_t& at,
     {"cdots","⋯"},{"ldots","…"},{"therefore","∴"},{"because","∵"},
     {"quad"," "},{"qquad","  "},{"limits",""},{"displaystyle",""},
     {"leftarrow","←"},{"Rightarrow","⇒"},{"Leftrightarrow","⇔"},
-    {"sin","sin"},{"cos","cos"},{"tan","tan"},{"ln","ln"},{"log","log"},
+    {"sin","sin"},{"cos","cos"},{"tan","tan"},{"ln","ln"},{"log","log"},{"lg","lg"},{"lcm","lcm"},
     {"left",""},{"right",""}
     ,{"epsilon","ε"},{"varepsilon","ϵ"},{"zeta","ζ"},{"eta","η"},
     {"iota","ι"},{"kappa","κ"},{"nu","ν"},{"xi","ξ"},{"omicron","ο"},
@@ -178,6 +178,10 @@ static bool latexDisplayToken(const char* text, size_t length, size_t& at,
     std::string value;size_t next=open;
     if(!latexArgument(text,length,next,value,depth))return false;
     out+=(rootIndex=="3"?"³":rootIndex=="4"?"⁴":"");out+="√("+latexDisplayContent(value,depth+1)+")";at=next;return true;
+  }
+  if(command=="mathbb" && open<length && text[open]!='{') {
+    const char symbol=text[open];const char* mapped=symbol=='R'?"ℝ":symbol=='N'?"ℕ":symbol=='Z'?"ℤ":symbol=='Q'?"ℚ":symbol=='C'?"ℂ":nullptr;
+    if(mapped){out+=mapped;at=open+1;return true;}
   }
   if (open >= length || text[open]!='{') return false;
   unsigned nesting = 1;

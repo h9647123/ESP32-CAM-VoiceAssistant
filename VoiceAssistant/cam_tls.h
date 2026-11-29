@@ -1,7 +1,28 @@
 #pragma once
 #include <WiFiClientSecure.h>
 #include <time.h>
+#include <mbedtls/platform.h>
+#include <esp_heap_caps.h>
 #include "cam_board.h"
+#include "cam_psram_buffer.h"
+
+// Only mbedTLS uses this allocator. Do not change the global malloc policy:
+// Wi-Fi/PHY and camera DMA still require internal RAM. Large TLS record and
+// certificate buffers are CPU-accessed and can live in the board's OPI PSRAM.
+static void* camTlsCalloc(size_t count, size_t size) {
+  if (size && count > SIZE_MAX / size) return nullptr;
+  const size_t bytes=count*size;
+  if (bytes>=4096 && psramFound()) {
+    void* memory=heap_caps_calloc(count,size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(memory)return memory;
+  }
+  return heap_caps_calloc(count,size,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+}
+static void camTlsMemoryBegin() {
+  // Install once, before Wi-Fi or any TLS session; frees accept both heaps.
+  const int result=mbedtls_platform_set_calloc_free(camTlsCalloc,heap_caps_free);
+  Serial.printf("[CAM-TLS-MEM] allocator=%d large_buffers=psram trust=verified\n",result);
+}
 
 // Arduino ESP32 3.3.8 / ESP-IDF ships the Mozilla trust bundle in libmbedtls.
 extern const uint8_t camCaBundleStart[] asm("_binary_x509_crt_bundle_start");

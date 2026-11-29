@@ -13,7 +13,9 @@ class CamVideoMic {
     if(!pcm)pcm=(uint8_t*)heap_caps_malloc(CAPACITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!pcm)return false;
     int32_t stale[256];size_t bytes=0;
-    for(unsigned i=0;i<32;++i) {if(i2s_read(MIC_I2S_PORT,stale,sizeof(stale),&bytes,0)!=ESP_OK)return false;if(!bytes)break;if(i==31)return false;}
+    // The producer keeps filling DMA while we drain it. A full final read is
+    // not an initialization failure; the bounded drain simply drops old audio.
+    for(unsigned i=0;i<32;++i) {if(i2s_read(MIC_I2S_PORT,stale,sizeof(stale),&bytes,0)!=ESP_OK)return false;if(!bytes)break;}
     if(micEvents)xQueueReset(micEvents);
     produced=consumed=0;overflow=readErrors=i2sOverflow=clips=0;startedMs=endedMs=0;
     stopRequested=false;running=true;

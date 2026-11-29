@@ -3,6 +3,7 @@
 #define ARDUINOJSON_ENABLE_ARDUINO_PRINT 0
 #define ARDUINOJSON_ENABLE_PROGMEM 0
 #include "Arduino.h"
+#include "cam_json_config.h"
 #include <ArduinoJson.h>
 #include <cassert>
 #include <vector>
@@ -14,7 +15,9 @@ static void yield(){}
 #include "cam_search_body.h"
 #include "cam_rich_state.h"
 #include "cam_photo_order.h"
-struct Config{uint8_t searchProvider=1;bool searchFetchEnabled=false;String tavilyApiKey="fixture-tavily",deepseekSearchKey="fixture-deepseek",customSearchKey="fixture-custom",customSearchUrl="https://gateway.example/v1/tools/search",searchApiUrl;}cfg;
+#include "cam_http_ui.h"
+#include "cam_search_mode.h"
+struct Config{SearchMode searchMode=SearchMode::Auto;uint8_t searchProvider=1;bool searchFetchEnabled=false;String tavilyApiKey="fixture-tavily",deepseekSearchKey="fixture-deepseek",customSearchKey="fixture-custom",customSearchUrl="https://gateway.example/v1/tools/search",searchApiUrl;}cfg;
 static String lastError,camLastSearchSources;
 static constexpr size_t LLM_SEARCH_CONTEXT_MAX_BYTES=2400;
 static constexpr unsigned TAVILY_HTTP_TIMEOUT_MS=15000,TAVILY_HTTP_ATTEMPTS=2;

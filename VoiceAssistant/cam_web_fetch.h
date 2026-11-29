@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include "cam_psram_buffer.h"
 
 // Decode only the first page-content string. Never buffer a complete webpage.
 // HTTPClient removes chunk framing before writing here. A short write closes
@@ -10,7 +11,8 @@ class CamWebFetchSink : public Stream {
   bool ready=false, rejected=false, truncated=false;
   bool (*cancelled)()=nullptr;
   uint32_t started=millis(), timeoutMs=12000;
-  static constexpr size_t LIMIT=1500, WIRE_LIMIT=131072;
+  static constexpr size_t LIMIT=4000, WIRE_LIMIT=262144;
+  CamWebFetchSink() : text(camPsramBuffer(LIMIT+8)) {}
   size_t write(uint8_t c) override { return write(&c,1); }
   size_t write(const uint8_t* data,size_t count) override {
     if(ready || rejected)return 0;

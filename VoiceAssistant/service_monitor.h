@@ -190,6 +190,8 @@ static void serviceMonitorTick() {
   if(!servicePending && serviceLastStarted && millis()-serviceLastStarted<ASR_MONITOR_INTERVAL_MS) return;
   if(serviceProbeBusy()) return; // Deferred, never interrupt audio or photography.
   if(time(nullptr)<1700000000) { serviceCheckSummary="Waiting for time"; return; }
+  // An idle camera owns DMA/internal blocks needed by mbedTLS. Never overlap.
+  if(camCameraReady)camStopPreviewCamera();
   auto* job=new(std::nothrow) ServiceProbe;
   if(!job) return;
   job->started=millis(); job->full=serviceNeedsFullProbe(serviceFullPending,serviceAiKnown,serviceAiOk);

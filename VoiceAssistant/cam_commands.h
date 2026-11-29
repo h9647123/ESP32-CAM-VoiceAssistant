@@ -67,7 +67,7 @@ static void camPrintHelp() {
   Serial.println("  cam help | cam debug | cam preview | cam album | cam videos | cam view export | ui screenshot");
   Serial.println("  searchprovider tavily|deepseek|custom|status | searchmode off|auto|status");
   Serial.println("  customsearchurl <HTTP(S) endpoint> | searchkey deepseek|custom <key>|clear");
-  Serial.println("  searchfetch on|off (AUTO: at most 3 pages) | searchsources | webstatus");
+  Serial.println("  searchfetch on|off (AUTO: at most 8 pages) | searchsources | webstatus");
   Serial.println("  models (image capability labels) | modeladd <id> vision|text | modelremove <id>");
   Serial.println("  llm reply on|off (completed visible answer on serial, default on)");
   Serial.println("  Web camera: POST /api/cam/capture, GET /api/cam/photo (Web UI must be enabled)");

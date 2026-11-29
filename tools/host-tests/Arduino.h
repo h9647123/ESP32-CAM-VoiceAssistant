@@ -33,6 +33,7 @@ public:
  bool concat(const char* s){append(s);return true;}
  long toInt()const{return std::strtol(c_str(),nullptr,10);}
  bool concat(const char* s,size_t n){append(s,n);return true;}
+ void replace(const String& from,const String& to){if(from.empty())return;size_t at=0;while((at=find(from,at))!=npos){std::string::replace(at,from.size(),to);at+=to.size();}}
 };
 class Print {
 public:

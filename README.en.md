@@ -1,3 +1,7 @@
+> **Latest: v0.4.41-cam (2026-11-30).** All overflowing Chinese/English marquees loop left; About fields scroll without truncation. Native USB TF storage defaults to read-only; editing requires a serial warning and a `y` confirmation. Web debug now requires user `cam` and a per-enable password shown on the board/serial. Includes storage, input and microphone recovery fixes. [Release notes](docs/RELEASE-v0.4.41-cam.md).
+>
+> Build with `USBMode=default` (TinyUSB OTG), UART logs. Release binaries use blank credentials. App-only updates use `0x10000` only after checking the matching huge_app partition layout. The older feature history below describes previous releases.
+
 # ESP32-CAM-VoiceAssistant
 
 [中文](README.md) | **English**

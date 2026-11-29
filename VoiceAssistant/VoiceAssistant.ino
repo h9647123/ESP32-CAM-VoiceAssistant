@@ -199,6 +199,7 @@
 #include "buffered_mic.h"
 #include "asr_capture_limits.h"
 #include "cam_iat_stream.h"
+#include "cam_ws_upgrade.h"
 #include "service_probe_policy.h"
 #include <lwip/sockets.h>
 #include <lwip/tcp.h>
@@ -220,9 +221,12 @@
 #include "cam_draft_edit.h"
 static CamDraftEraseGesture draftEraseGesture;
 static bool draftClearConfirm=false;
+static String draftEraseBefore;
+static size_t draftEraseBeforeCount=0;
 #include "cam_llm_policy.h"
 #include "cam_http_ui.h"
 #include "cam_capture.h"
+#include "cam_daily_log.h"
 #include "iat_dns_fallback.h"
 
 #include "xfyun_iat_v2.h"
@@ -264,7 +268,14 @@ static constexpr uint8_t SLEEP_MINUTES_MAX = 30;
 static constexpr uint8_t DEFAULT_SLEEP_MINUTES = 0;
 static constexpr uint8_t MENU_ITEM_MAX_COUNT = 29;
 static constexpr uint8_t UI_STYLE_COUNT = 5;
-static constexpr int CHAT_TEXT_MAX_WIDTH = 204;
+// Text stops short of the scrollbar strip so wrapped lines do not crowd it.
+// CHAT_TEXT_LEFT is where drawRichTextLine() starts each chat row; the strip
+// holding the scrollbar starts at x=222.
+static constexpr int CHAT_TEXT_MAX_WIDTH = 196;
+static constexpr int CHAT_TEXT_LEFT = 14;
+static constexpr int CHAT_SCROLL_STRIP_LEFT = 222;
+static_assert(CHAT_TEXT_LEFT + CHAT_TEXT_MAX_WIDTH + 8 <= CHAT_SCROLL_STRIP_LEFT,
+              "chat text must keep at least 8px of right margin");
 // Conversation window geometry is runtime, not compile-time: the environment
 // card is dropped when sensing is off and the reclaimed rows become extra chat
 // history.  applyChatLayout() recomputes these and resizes the sprite.
@@ -342,7 +353,7 @@ static constexpr uint32_t LLM_STREAM_TOTAL_TIMEOUT_MS = 300000;
 // below the HTTP request budget so a stalled TLS record fails fast enough for
 // the caller's retry loop to run another attempt.
 static constexpr uint32_t LLM_HTTP_SOCKET_TIMEOUT_S = 8;
-static constexpr size_t LLM_SEARCH_CONTEXT_MAX_BYTES = 2400;
+static constexpr size_t LLM_SEARCH_CONTEXT_MAX_BYTES = 6400;
 static constexpr size_t LLM_SEARCH_QUERY_MAX_BYTES = 320;
 // A gate answer is displayed directly only when it is explicitly marked with
 // ANSWER:. Bound it so a malformed provider response cannot consume the chat
@@ -354,9 +365,9 @@ static constexpr size_t LLM_SEARCH_DIRECT_ANSWER_MAX_BYTES = 4096;
 // MAX_HISTORY_BYTES because it depends on that cap.  With PSRAM enabled the
 // whole 150 KB session can be sent, and `contextlimit` lowers it when a smaller
 // request is preferable for latency or token cost.
-static const char* APP_VERSION = "v0.4.31-cam";
+static const char* APP_VERSION = "v0.4.41-cam";
 static const char* APP_SIGNATURE = "BYHCL-CAM";
-static const char* APP_BUILD_DATE = "2026-11-14";
+static const char* APP_BUILD_DATE = "2026-11-30";
 
 // The screen RES shares EN and cannot be pulsed independently by this MCU.
 // Start each initialization from a defined controller state even when only the
@@ -609,6 +620,7 @@ static String camBufferedIatLanguage;
 static uint32_t camIatLiveSentSamples=0;
 static bool camBufferedEnglishMode = false;
 static QueueHandle_t micEvents=nullptr;
+static bool micInitialized=false;
 static uint8_t* asrFrameBuffer=nullptr;
 static size_t asrFrameCapacity=0;
 static uint32_t asrWsConnectMs=0, asrUploadMs=0, asrFinalWaitMs=0;
@@ -626,7 +638,9 @@ Button prevButton{BUTTON_PREV_PIN};
 struct ButtonEvent { uint32_t generation; uint8_t key, flags; };
 static QueueHandle_t buttonEvents = nullptr;
 static std::atomic<uint32_t> buttonUiGeneration{0}, buttonSamples{0}, buttonOverflows{0};
-static std::atomic<uint32_t> buttonClicks[3];
+static std::atomic<uint32_t> buttonClicks[3], buttonReleases[3];
+static bool recordingReleaseWatch=false,recordingStopRequested=false;
+static uint32_t recordingReleaseBaseline=0;
 static TaskHandle_t buttonSamplerTask = nullptr;
 
 struct RuntimeConfig {
@@ -660,7 +674,7 @@ struct RuntimeConfig {
   String llmProviderName;
   String tavilyApiKey;
   uint8_t searchProvider=0;
-  bool searchFetchEnabled=false;
+  bool searchFetchEnabled=true;
   String deepseekSearchKey,customSearchKey,customSearchUrl;
   // Search endpoint. Empty means the public Tavily service; set it to a
   // self-hosted Tavily-compatible endpoint (for example the h9647123.cn
@@ -736,6 +750,7 @@ struct WifiPassMap {
 };
 std::vector<WifiPassMap> wifiPassMaps;
 std::vector<String> modelProfiles;
+static bool camProfileListsSavedOk=true;
 std::vector<ProviderProfile> providerProfiles;
 std::vector<PromptProfile> promptProfiles;
 AppState appState = AppState::Boot;
@@ -1078,6 +1093,7 @@ static void stopDebugWebServer();
 // Declared here because the serial `webui` command reports it; the server object
 // itself lives below with its handlers.
 static bool debugWebRunning = false;
+static String debugWebPassword;
 static void drawMenuListAt(uint8_t topIndex, int yOffset = 0,
                            int arrowX = MENU_ARROW_RIGHT_X,
                            uint8_t thumbScroll = 255);
@@ -1738,7 +1754,8 @@ static void loadProfileLists() {
     provider.apiUrl = runtimePrefs.getString((prefix + "url").c_str(), "");
     provider.apiKey = runtimePrefs.getString((prefix + "key").c_str(), "");
     provider.selectedModel = runtimePrefs.getString((prefix + "sel").c_str(), "");
-    uint8_t count = runtimePrefs.getUChar((prefix + "mcount").c_str(), 0);
+    // v0435 used a 16-byte key rejected by NVS; recover every retained model slot.
+    uint8_t count = runtimePrefs.getUChar((prefix + "mc").c_str(), MAX_MODEL_PROFILES);
     count = min(count, MAX_MODEL_PROFILES);
     for (uint8_t j = 0; j < count; ++j) {
       String model = runtimePrefs.getString((prefix + "m" + j).c_str(), "");
@@ -1776,6 +1793,7 @@ static void loadProfileLists() {
 }
 
 static void saveProfileLists() {
+  camProfileListsSavedOk=true;
   runtimePrefs.putUChar("wifi_count", wifiProfiles.size());
   for (uint8_t i = 0; i < MAX_WIFI_PROFILES; ++i) {
     String ssidKey = String("wifi_ssid") + i;
@@ -1819,18 +1837,23 @@ static void saveProfileLists() {
       runtimePrefs.putString((prefix + "url").c_str(), provider.apiUrl);
       runtimePrefs.putString((prefix + "key").c_str(), provider.apiKey);
       runtimePrefs.putString((prefix + "sel").c_str(), provider.selectedModel);
-      runtimePrefs.putUChar((prefix + "mcount").c_str(), provider.models.size());
       for (uint8_t j = 0; j < MAX_MODEL_PROFILES; ++j) {
         String key = prefix + "m" + j;
         if (j < provider.models.size()) runtimePrefs.putString(key.c_str(), provider.models[j]);
         else runtimePrefs.remove(key.c_str());
       }
+      // Publish the count after slots; verify values instead of claiming success
+      // when NVS is full or a write was rejected.
+      runtimePrefs.putUChar((prefix + "mc").c_str(), provider.models.size());
+      if(runtimePrefs.getUChar((prefix+"mc").c_str(),255)!=provider.models.size())camProfileListsSavedOk=false;
+      for(uint8_t j=0;j<provider.models.size();++j)
+        if(runtimePrefs.getString((prefix+"m"+j).c_str(),"")!=provider.models[j])camProfileListsSavedOk=false;
     } else {
       runtimePrefs.remove((prefix + "name").c_str());
       runtimePrefs.remove((prefix + "url").c_str());
       runtimePrefs.remove((prefix + "key").c_str());
       runtimePrefs.remove((prefix + "sel").c_str());
-      runtimePrefs.remove((prefix + "mcount").c_str());
+      runtimePrefs.remove((prefix + "mc").c_str());
       for (uint8_t j = 0; j < MAX_MODEL_PROFILES; ++j) {
         runtimePrefs.remove((prefix + "m" + j).c_str());
       }
@@ -1905,7 +1928,7 @@ static void loadRuntimeConfig() {
   cfg.searchApiUrl = runtimePrefs.getString("search_url", "");
   camSerialReplies=runtimePrefs.getBool("serial_reply",true);
   cfg.searchProvider=min<uint8_t>(2,runtimePrefs.getUChar("search_prov",0));
-  cfg.searchFetchEnabled=runtimePrefs.getBool("search_fetch",false);
+  cfg.searchFetchEnabled=runtimePrefs.getBool("search_fetch",true);
   cfg.deepseekSearchKey=runtimePrefs.getString("ds_search_key","");
   cfg.customSearchKey=runtimePrefs.getString("cs_search_key","");
   cfg.customSearchUrl=runtimePrefs.getString("cs_search_url","");
@@ -2659,6 +2682,7 @@ static void saveRuntimeConfig() {
   runtimePrefs.putString("svc_fp", serviceCheckFingerprint);
   saveProfileLists();
   camSaveModelCapabilities();
+  if(!camProfileListsSavedOk)Serial.println("[NVS] model list verification failed; retry after checking NVS space");
   runtimePrefs.end();
   selectCurrentProfilesForMenu();
 }
@@ -3369,6 +3393,8 @@ static void printHelp() {
   Serial.println(F("  ui status|audit|home|menu|menustart|menuend|info|info2"));
   Serial.println(F("  ui item <1-N> | ui items          Navigate or inspect the UI"));
   Serial.println(F("  key a|b|c [hold|repeat|release]   Virtual buttons"));
+  Serial.println(F("  usb status|on|off                  Native USB TF disk"));
+  Serial.println(F("  usb mode readonly|edit            Edit requires warning + y within 30s"));
   Serial.println(F("  sleepnow                          Display sleep/wake test"));
   Serial.println();
   Serial.println(F("  wifi connect <ssid> <password>    Connect and save Wi-Fi"));
@@ -4574,7 +4600,8 @@ static bool mathScriptSpan(const String& text, size_t markerIndex,
     if (signedNumber) ++end;
     if (asciiDigit(text[start]) || signedNumber) {
       while (end < text.length() && asciiDigit(text[end])) ++end;
-      if(end<text.length() && (text[end]=='+' || text[end]=='-'))++end;
+      if(end<text.length() && (text[end]=='+' || text[end]=='-') &&
+          (end+1==text.length() || (!asciiAlnum(text[end+1]) && text[end+1]!='(' && text[end+1]!='{' && text[end+1]!='\\')))++end;
     }
     script = text.substring(start, end);
     nextIndex = end;
@@ -4819,11 +4846,16 @@ static void wrapIntoLines(const String& text, int maxWidth,
         if(!depth && richTextWidth(prefix()+text.substring(at,next))<=maxWidth)end=next;
       }
     }
-    if(!code && ch>='A' && ch<='Z') {
+    // Wrap English at word boundaries in body text and inside code spans so a
+    // word or identifier is not cut in half.  A token that is itself wider than
+    // the screen, and an unbroken URL segment, still fall back to the existing
+    // character-by-character path; URLs otherwise break at their punctuation.
+    if(asciiAlpha(ch)) {
       size_t next=at;
       while(next<text.length() && next-at<80) {
         const unsigned char c=text[next];
-        if((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='('||c==')'){++next;continue;}
+        if((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='('||c==')' ||
+           ((c=='\'' || c=='-') && next+1<text.length() && asciiAlpha(text[next+1]))){++next;continue;}
         String group;size_t stop=next;if(mathScriptSpan(text,next,group,stop)){next=stop;continue;}break;
       }
       if(next>end && richTextWidth(prefix()+text.substring(at,next))<=maxWidth)end=next;
@@ -4944,6 +4976,11 @@ static bool clearHistoryAndReturn() {
   lastError = "";
   pages.clear();
   chatLines.clear();
+  chatLineRoles.clear();
+  chatRoundStarts.clear();
+  chatScrollPixels=chatScrollTargetPixels=0;
+  chatScrollHoldDir=0;
+  lastFailedQuestion="";lastFailedUseSearch=false;
   chatScroll = 0;
   chatAutoScrollBottom = true;
   menuEditing = false;
@@ -4951,6 +4988,8 @@ static bool clearHistoryAndReturn() {
   uiPage = UiPage::Page1;
   saveRuntimeConfig();
   setState(AppState::Idle, uiText("上下文已清空","History cleared","History cleared"));
+  drawPage1();
+  drawPage1Footer(uiText("上下文已清空","History cleared","History cleared"));
   return true;
 }
 
@@ -5109,9 +5148,10 @@ static bool sendAsrFramePacked(const std::vector<uint8_t>& frame) {
 }
 
 static void closeAsrSocket() {
-  if (asrClient->connected()) {
-    asrClient->stop();
-  }
+  // A disconnected TLS socket can still own unread data and TLS buffers.
+  // Always dispose both transports before a fresh, reconfigured handshake.
+  asrTlsClient.stop();
+  asrPlainClient.stop();
   asrConnected = false;
   asrSessionActive = false;
 }
@@ -5764,7 +5804,7 @@ static bool sendAsrInitFrame() {
   return sendAsrFramePacked(frame);
 }
 
-static bool openAsrWebSocket(const String& headers) {
+static bool openAsrWebSocket(const String& headers,unsigned attempt=0) {
   closeAsrSocket();
   IatEndpoint endpoint;
   if (cfg.asrProvider == AsrProvider::CustomIat) {
@@ -5774,15 +5814,17 @@ static bool openAsrWebSocket(const String& headers) {
   }
   asrClient = endpoint.tls ? static_cast<NetworkClient*>(&asrTlsClient) : static_cast<NetworkClient*>(&asrPlainClient);
   const bool customIat=cfg.asrProvider==AsrProvider::CustomIat;
-  const uint32_t headerTimeout=customIat?CUSTOM_IAT_HEADER_TIMEOUT_MS:2000U;
+  const uint32_t headerTimeout=CUSTOM_IAT_HEADER_TIMEOUT_MS;
   if (endpoint.tls) {
-    if(!camConfigureTls(asrTlsClient)){lastError="ASR TLS clock unavailable";return false;}
-    if(customIat)asrTlsClient.setHandshakeTimeout(SERVICE_TLS_HANDSHAKE_SECONDS);
+    if(!camConfigureTls(asrTlsClient)){lastError=asrProviderText(cfg.asrProvider)+" ASR TLS clock unavailable";return false;}
+    asrTlsClient.setHandshakeTimeout(SERVICE_TLS_HANDSHAKE_SECONDS);
   }
   asrClient->setTimeout(headerTimeout);
   if (!iatConnectWithDnsFallback(*asrClient,asrTlsClient,endpoint,ASR_CONNECT_TIMEOUT_MS,customIat)) {
     Serial.printf("[ASR-CONNECT] phase=transport host=%s port=%u timeout_ms=%u tls=%u\n",
         endpoint.host.c_str(),unsigned(endpoint.port),unsigned(ASR_CONNECT_TIMEOUT_MS),unsigned(endpoint.tls));
+    lastError=asrProviderText(cfg.asrProvider)+" ASR transport connect timeout";
+    camDailyLog.event("asr","connect_transport_failed",WiFi.status(),ASR_CONNECT_TIMEOUT_MS,endpoint.port);
     Serial.println("[ASR] transport connect failed");
     return false;
   }
@@ -5820,33 +5862,37 @@ static bool openAsrWebSocket(const String& headers) {
 
   if (asrClient->write(reinterpret_cast<const uint8_t*>(request.c_str()),
                       request.length()) != request.length()) {
+    lastError=asrProviderText(cfg.asrProvider)+" ASR handshake send failed";
     Serial.println("[ASR] websocket handshake send failed");
     closeAsrSocket();
     return false;
   }
 
-  String status = asrClient->readStringUntil('\n');
-  status.trim();
-  if (!status.startsWith("HTTP/1.1 101") && !status.startsWith("HTTP/1.0 101")) {
-    Serial.printf("[ASR-CONNECT] phase=http_upgrade http_status=%d header_timeout_ms=%lu\n",
-        status.startsWith("HTTP/")?status.substring(9,12).toInt():0,(unsigned long)headerTimeout);
-    Serial.println("[ASR] websocket handshake failed: " + status);
-    uint32_t started = millis();
-    while (asrClient->connected() && millis() - started < 1000) {
-      String line = asrClient->readStringUntil('\n');
-      line.trim();
-      if (!line.length()) break;
-      Serial.println("[ASR] " + line);
-    }
-    closeAsrSocket();
-    return false;
+  const String acceptInput=wsKey+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  uint8_t acceptDigest[20];
+  if(mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA1),reinterpret_cast<const uint8_t*>(acceptInput.c_str()),acceptInput.length(),acceptDigest)!=0) {
+    lastError=asrProviderText(cfg.asrProvider)+" ASR handshake digest failed";closeAsrSocket();return false;
   }
-
-  uint32_t started = millis();
-  while (asrClient->connected() && millis() - started < headerTimeout) {
-    String line = asrClient->readStringUntil('\n');
-    line.trim();
-    if (!line.length()) break;
+  const String expectedAccept=base64::encode(acceptDigest,sizeof(acceptDigest));
+  CamWsUpgrade upgrade(expectedAccept.c_str());const uint32_t began=millis();
+  while(!upgrade.done && !upgrade.failed && millis()-began<headerTimeout) {
+    if(asrClient->available())upgrade.feed(char(asrClient->read()));
+    else if(!asrClient->connected())break;
+    else delay(1);
+  }
+  Serial.printf("[ASR-CONNECT] phase=http_upgrade status=%d complete=%u accept=%u elapsed_ms=%lu attempt=%u\n",
+      upgrade.status,unsigned(upgrade.done),unsigned(upgrade.accept),(unsigned long)(millis()-began),attempt+1);
+  if(!upgrade.valid()) {
+    lastError=asrProviderText(cfg.asrProvider)+" ASR "+(upgrade.status?String("handshake HTTP ")+String(upgrade.status)+(upgrade.status==101?" invalid upgrade":""):String("handshake response timeout"));
+    camDailyLog.event("asr","upgrade_failed",upgrade.status,upgrade.bytes,millis()-began);
+    closeAsrSocket();
+    // A new connection is safe only here, before any PCM/init payload was sent.
+    // Never retry authentication failures or replay partially uploaded speech.
+    if(!attempt && WiFi.status()==WL_CONNECTED &&
+        (upgrade.status==0 || upgrade.status==502 || upgrade.status==503 || upgrade.status==504)) {
+      delay(120);lastError="";return openAsrWebSocket(headers,1);
+    }
+    return false;
   }
   asrConnected = true;
   Serial.println("[ASR] websocket connected");
@@ -5931,13 +5977,13 @@ static bool startXfyunAsrSession() {
 
 static bool startXfyunAsrSessionV2() {
   if (!isAsrConfigured()) {
-    lastError = "XFYUN ASR not configured";
+    lastError = asrProviderText(cfg.asrProvider)+" ASR not configured";
     return false;
   }
   transcript = pendingQuestion;
   configureNtp();
-  if (!refreshClockCache(3000) || time(nullptr) < 1700000000) {
-    lastError = "XFYUN needs NTP time";
+  if (cfg.asrProvider!=AsrProvider::CustomIat && (!refreshClockCache(3000) || time(nullptr) < 1700000000)) {
+    lastError = asrProviderText(cfg.asrProvider)+" needs NTP time";
     return false;
   }
   asrStableTranscript = "";
@@ -5967,7 +6013,7 @@ static bool startXfyunAsrSessionV2() {
   cfg.asrHost = savedHost;
   cfg.asrPath = savedPath;
   if (!ok) {
-    lastError = "XFYUN ASR connect failed";
+    if(!lastError.length())lastError = asrProviderText(cfg.asrProvider)+" ASR connect failed";
     closeAsrSocket();
     xfyunAsrMode = false;
     return false;
@@ -6059,7 +6105,7 @@ static bool checkActiveAsrTransport() {
     const String savedError = lastError;
     const bool savedSleeping = screenSleeping;
     screenSleeping = true; // The synthetic silence check must not repaint a user's draft.
-    bool ok = startXfyunAsrSessionV2();
+    bool ok = camAcquireModelTransport() && startXfyunAsrSessionV2();
     uint8_t silence[1024] = {};
     for (unsigned i = 0; ok && i < 16; ++i) {
       ok = sendXfyunAsrAudioV2(silence, sizeof(silence), false) && !asrHadError;
@@ -6067,7 +6113,7 @@ static bool checkActiveAsrTransport() {
     }
     if (ok) { finishAsrSession(); ok = !asrHadError && xfyunIat.acknowledged && xfyunIat.finalReceived; }
     closeAsrSocket();
-    Serial.println(String("[ASR-CHECK] XFYUN IAT V2 service ") + (ok ? "OK (synthetic silence only)" : "FAILED"));
+    Serial.println(String("[ASR-CHECK] ")+asrProviderText(cfg.asrProvider)+" service " + (ok ? "OK (synthetic silence only)" : "FAILED"));
     if (!ok && lastError.length()) Serial.println("[ASR-CHECK] " + lastError);
     const String recognizedQuestion = ok ? asrBestTranscript : String("");
     transcript = savedTranscript; asrBestTranscript = savedBest;
@@ -6184,7 +6230,9 @@ static bool sendRawWebSocketText(const uint8_t* data, size_t len) {
   const uint32_t random=esp_random();uint8_t mask[4];memcpy(mask,&random,4);
   memcpy(frame+at,mask,4);at+=4;
   for(size_t i=0;i<len;++i) frame[at+i]=data[i]^mask[i&3];
-  return camRunHttpWithUi([&](){return writeAsrAll(frame,total)?1:0;})==1;
+  const bool ok=camRunHttpWithUi([&](){return writeAsrAll(frame,total)?1:0;})==1;
+  if(!ok){pollAsrSocket();camDailyLog.event("asr","upload_failed",asrSentPcmBytes,asrCloseCode,unsigned(WiFi.status()));}
+  return ok;
 }
 
 static bool sendXfyunAsrAudio(const uint8_t* data, size_t len, bool last) {
@@ -6256,7 +6304,7 @@ static bool sendAsrAudio(const uint8_t* data, size_t len, bool last) {
 static void finishAsrSession() {
 
   if (!sendAsrAudio(nullptr, 0, true)) {
-    lastError = "ASR final send failed";
+    if(!lastError.length())lastError = "ASR final send failed";
     return;
   }
 
@@ -6290,6 +6338,8 @@ static void finishAsrSession() {
 }
 
 static void printCustomAsrStats(const char* source, bool ok, uint32_t totalStarted) {
+  camDailyLog.event("asr",ok?"complete":"failed",asrSentPcmBytes,asrCloseCode,millis()-totalStarted);
+  camDailyLog.event("asr","timing_ms",asrWsConnectMs,asrUploadMs,asrFinalWaitMs);
   const bool mic=strcmp(source,"mic")==0;
   const auto& capture=bufferedMic.stats;
   const uint32_t count=mic?capture.samples:uint32_t(asrInputPcmBytes/2);
@@ -6336,6 +6386,7 @@ static bool uploadCustomPcm(const int16_t* pcm, size_t bytes, const char* source
 }
 
 static bool initMic() {
+  if(micInitialized)return true;
   i2s_config_t i2sConfig = {};
   i2sConfig.mode = i2s_mode_t(I2S_MODE_MASTER | I2S_MODE_RX);
   i2sConfig.sample_rate = MIC_SAMPLE_RATE;
@@ -6365,15 +6416,17 @@ static bool initMic() {
   err = i2s_set_pin(MIC_I2S_PORT, &pinConfig);
   if (err != ESP_OK) {
     Serial.printf("[I2S] set pin failed: %d\n", err);
+    i2s_driver_uninstall(MIC_I2S_PORT);micEvents=nullptr;
     return false;
   }
   i2s_zero_dma_buffer(MIC_I2S_PORT);
+  micInitialized=true;
   return true;
 }
 
 static size_t readPcmChunk(int16_t* out, size_t samples, uint32_t timeoutMs,
                            uint32_t* rmsOut) {
-  if (!bufferedMic.resumeDriver()) return 0;
+  if (!initMic() || !bufferedMic.resumeDriver()) return 0;
   size_t produced = 0;
   uint64_t sumSq = 0;
   int32_t raw[256];
@@ -6557,6 +6610,8 @@ static UiStyle themedStyle() {
 }
 static UiStyle currentStyle(){UiStyle style=themedStyle();style.thinking=tft.color565(160,160,160);return style;}
 
+#include "cam_marquee.h"
+
 static String fitText(const String& text, int maxWidth) {
   if (maxWidth <= 0 || tft.textWidth(text) <= maxWidth) return text;
   String result = text;
@@ -6672,7 +6727,7 @@ static void drawPage1TopLine() {
 static void drawPage1InfoLine() {
   lgfx::LGFXBase& header = headerSpriteReady ? static_cast<lgfx::LGFXBase&>(headerSprite)
                                              : static_cast<lgfx::LGFXBase&>(tft);
-  if (!recording && !stoppingRecording && !camHttpUiActive) camRefreshSdUsage();
+  // SD usage is refreshed by idle maintenance, never by rendering.
   header.setTextSize(1);
   const uint16_t cardBg = header.color565(12, 26, 40);
   // Clear this area even when unmounted so a shorter value leaves no old digits.
@@ -6703,7 +6758,7 @@ static void drawClockPage(bool full) {
   String t = timeText();
   String d = dateText();
   const String frame=t+"|"+d+"|"+state+"|"+String(clockSynced)+"|"+String(uint8_t(cfg.uiLanguage))+"|"+
-      String(cfg.uiStyle);
+      String(cfg.uiStyle)+"|"+(appState==AppState::Boot?footerStatusDetail:String())+"|"+String(appState==AppState::Boot?millis()/80:0);
   if(!full && frame==clockFrameKey) return;
   clockFrameKey=frame; view.fillScreen(TFT_BLACK);
 
@@ -6712,7 +6767,7 @@ static void drawClockPage(bool full) {
   view.setTextSize(1);
   view.setTextColor(style.title, headerBg);
   view.setCursor(10, 5);
-  view.print(clockSynced ? uiText("网络时钟", "网络时钟", "NTP Clock") : uiText("本地时钟", "本地时钟", "Local Clock"));
+  view.print(clockSynced ? uiText("网络时钟", "NTP Clock", "NTP Clock") : uiText("本地时钟", "Local Clock", "Local Clock"));
   state = fitText(state, 86);
   view.setTextColor(online ? TFT_GREEN : TFT_ORANGE, headerBg);
   view.setCursor(230 - view.textWidth(state), 5);
@@ -6723,7 +6778,7 @@ static void drawClockPage(bool full) {
   view.setTextSize(1);
   view.setTextColor(TFT_DARKGREY, timeBg);
   view.setCursor(12, 36);
-  view.print(clockSynced ? uiText("网络日期与时间", "网络日期与时间", "NTP date & time") : uiText("设备日期与时间", "设备日期与时间", "Device date & time"));
+  view.print(clockSynced ? uiText("网络日期与时间", "NTP date & time", "NTP date & time") : uiText("设备日期与时间", "Device date & time", "Device date & time"));
   view.setTextSize(3);
   t = fitText(t, 210);
   int tx = (240 - view.textWidth(t)) / 2;
@@ -6741,12 +6796,12 @@ static void drawClockPage(bool full) {
   view.fillRoundRect(4, 197, 232, 39, 6, cardBg);
   view.drawRoundRect(4, 197, 232, 39, 6, border);
   const String settingsHint = uiText("时钟模式", "Clock mode", "Clock mode");
-  const String exitHint = uiText("长按A：返回助手", "Hold A: assistant", "Hold A: assistant");
+  const String exitHint = appState==AppState::Boot && footerStatusDetail.length()?footerStatusDetail:uiText("长按A：返回助手", "Hold A: assistant", "Hold A: assistant");
   view.setTextColor(TFT_DARKGREY, cardBg);
   view.setCursor(max(4, int((240 - view.textWidth(settingsHint)) / 2)), 200);
   view.print(settingsHint);
   view.setCursor(max(4, int((240 - view.textWidth(exitHint)) / 2)), 218);
-  view.print(exitHint);
+  camDrawMarquee(view,10,218,220,exitHint,14,true);
   view.setTextSize(1);
   view.pushSprite(0,0); ++clockFramePushes;
 }
@@ -6968,7 +7023,8 @@ static void drawFooterBadgeA(lgfx::LGFXBase& target,int cx,int cy,uint16_t backg
 
 static void drawPage1Footer(const String& detail) {
   if (uiPage != UiPage::Page1 || screenSleeping) return;
-  if(recording || (bufferedMic.active() && appState==AppState::Listening)) {
+  if(cfg.clockMode){if(detail.length())footerStatusDetail=detail;drawClockPage(false);return;}
+  if(!recordingStopRequested && !stoppingRecording && (recording || (bufferedMic.active() && appState==AppState::Listening))) {
     drawRecordingFooter(usesIatV2()?bufferedMic.liveRms.load():recordingFooterRms);return;
   }
   auto& footer=footerCanvas();
@@ -6984,10 +7040,12 @@ static void drawPage1Footer(const String& detail) {
         uiText("图片处理中 ","Image request ","Image request ")+String((millis()-camVisionRequestStarted)/1000)+"s\n"+uiText("C:取消，保留图片","C:cancel, keep photos","C:cancel, keep photos") :
         (footerStatusDetail.length() ? footerStatusDetail : uiText("正在思考...", "Thinking...", "Thinking..."));
     else if (appState == AppState::Error) {
-      text = lastFailedQuestion.length()
-                 ? uiText("A:重试  C:关闭\n长按A:语音", "A: retry  C: dismiss\nHold A: speak", "A: retry  C: dismiss\nHold A: speak")
-                 : uiText("错误：", "Error: ", "Error: ") + (lastError.length() ? uiErrorText(lastError) : uiText("未知错误", "unknown", "unknown")) +
-                       "\n" + uiText("C:关闭  长按A:语音", "C: dismiss  Hold A: speak", "C: dismiss  Hold A: speak");
+      // Keep the diagnostic after a full redraw/wake as well as its first paint.
+      // Replacing it with retry controls made a long error appear to stop early.
+      text=uiText("错误：", "Error: ", "Error: ")+
+          (lastError.length()?uiErrorText(lastError):uiText("未知错误","unknown","unknown"))+"\n"+
+          (lastFailedQuestion.length()?uiText("A:重试 C:关闭","A:retry C:dismiss","A:retry C:dismiss"):
+           uiText("C:关闭 长按A:语音","C:dismiss Hold A:speak","C:dismiss Hold A:speak"));
     }
     else if(chatHistoryUnsaved)text=uiText("回复未保存，仍在内存\nA:菜单 检查存储","Reply unsaved; kept in RAM\nA:menu check storage","Reply unsaved; kept in RAM\nA:menu check storage");
     else {
@@ -7000,7 +7058,7 @@ static void drawPage1Footer(const String& detail) {
         text = uiText("图片 ","Photos ","Photos ")+String(camQuestionPhotoCount())+"/"+String(CAM_QUESTION_PHOTO_LIMIT)+
           uiText(camQuestionReadyForVoice?" 长A:录音\nA:菜单 C:撤回末图":" 长A:选择\nA:菜单 C:撤回末图",camQuestionReadyForVoice?" Hold A:voice\nA:menu C:undo photo":" Hold A:choose\nA:menu C:undo photo",camQuestionReadyForVoice?" Hold A:voice\nA:menu C:undo photo":" Hold A:choose\nA:menu C:undo photo");
       } else if (!camPhotoOnly && camVisionEnabled) {
-        text = camVoiceOnlyQuestion ? uiText("本次仅语音 长A:录音\nA:菜单 C:浏览","Voice only Hold A:speak\nA:menu C:scroll","Voice only Hold A:speak\nA:menu C:scroll") : uiText("拍照提问 长A:选择\n长B/C连滚 加A切轮","Hold A:choose question\nHold B/C:scroll +A:round","Hold A:choose question\nHold B/C:scroll +A:round");
+        text = camVoiceOnlyQuestion ? uiText("本次仅语音 长A:录音\nA:菜单 C:退出仅语音","Voice only Hold A:speak\nA:menu C:cancel voice only","Voice only Hold A:speak\nA:menu C:cancel voice only") : uiText("拍照提问 长A:选择\n长B/C连滚 加A切轮","Hold A:choose question\nHold B/C:scroll +A:round","Hold A:choose question\nHold B/C:scroll +A:round");
       } else if (camPhotoOnly && camQuestionReadyForVoice) {
         text=uiText("相册追问 长A:语音\nC:返回仅拍照","Album follow-up: hold A\nC:back to camera","Album follow-up: hold A\nC:back to camera");
       } else if (camPhotoOnly) {
@@ -7015,6 +7073,7 @@ static void drawPage1Footer(const String& detail) {
       }
     }
   }
+  camFooterMarqueeText=text;
   text = animatedFooterText(text, false);
   uint16_t textColor =
       appState == AppState::Error ? TFT_RED :
@@ -7024,6 +7083,7 @@ static void drawPage1Footer(const String& detail) {
   const String key="status|"+text+"|"+String(textColor)+"|"+String(actionColor);
   if(footerFrameKey==key) return;
   footerFrameKey=key;
+  camMarqueeClear(footer);
   footer.fillRect(0,y,240,38,TFT_BLACK);
   footer.fillRoundRect(4,y+1,232,37,6,footerBg);
   footer.drawRoundRect(4,y+1,232,37,6,textColor);
@@ -7038,15 +7098,14 @@ static void drawPage1Footer(const String& detail) {
   }
   const int textX = 34;
   const int maxWidth = 194;
-  line1 = fitTextMiddle(line1, maxWidth);
-  line2 = fitTextMiddle(line2, maxWidth);
+
   footer.setClipRect(32, y+3, 198, 32);
   footer.setTextColor(textColor, footerBg);
   footer.setCursor(textX, y+3);
-  footer.print(line1);
+  camDrawMarquee(footer,textX,y+3,maxWidth,line1,0);
   if (line2.length()) {
     footer.setCursor(textX, y+19);
-    footer.print(line2);
+    camDrawMarquee(footer,textX,y+19,maxWidth,line2,1);
   }
   footer.clearClipRect();
   if(footerSpriteReady) footerSprite.pushSprite(0,202);
@@ -7054,6 +7113,9 @@ static void drawPage1Footer(const String& detail) {
 
 static void drawRecordingFooter(uint32_t rms) {
   if (uiPage != UiPage::Page1 || screenSleeping) return;
+  if(recordingStopRequested || stoppingRecording) {
+    drawPage1Footer(uiText("正在识别...","Recognizing...","Recognizing..."));return;
+  }
   recordingFooterRms=rms;
   auto& footer=footerCanvas();const int y=footerSpriteReady?0:202;
   const String key="record|"+String(rms)+"|"+String(recordingAltLanguage)+"|"+String(cfg.asrEnglishMode)+"|"+String(asrAppendMode)+"|"+String(recordingReleaseKey)+"|"+String(int(cfg.uiLanguage))+"|"+String(currentStyle().menuText);
@@ -7171,6 +7233,13 @@ static String uiErrorText(const String& raw) {
   if(cfg.uiLanguage==UiLanguage::English) return chinese ? String("Request failed; please retry") : raw;
   if(chinese || !raw.length()) return raw;
   String lower=raw; lower.toLowerCase();
+  if(lower.indexOf("disconnected during upload")>=0)return "语音上传时连接断开，请重试";
+  if(lower.indexOf("context photo unavailable")>=0)return "历史图片缺失或TF读取失败，请检查原卡";
+  if(lower.indexOf("images outside context window")>=0)return "图片未进入本轮上下文，请重新选图";
+  if(lower.indexOf("jpeg source read failed")>=0)return "上传图片读取失败，请检查TF卡";
+  if(lower.indexOf("vision json overflow")>=0)return "图文请求过大，请缩短提示词或减少图片";
+  if(lower.startsWith("vision http "))return String("图像服务请求失败（")+String(raw.substring(12).toInt())+"）";
+  if((lower.indexOf("timeout")>=0 || lower.indexOf("connect failed")>=0) && (lower.indexOf("asr")>=0 || lower.indexOf("iat")>=0))return asrProviderText(cfg.asrProvider)+uiText(" 连接或握手超时，请检查网络后重试"," connection/handshake timeout; check network"," connection/handshake timeout; check network");
   if(lower.indexOf("timeout")>=0 || lower.indexOf("timed out")>=0) return "连接超时，请重试";
   if(lower.indexOf("memory")>=0 || lower.indexOf("allocation")>=0 || lower.indexOf("psram")>=0) return "内存不足，请重试";
   if(lower.indexOf("wi-fi")>=0 || lower.indexOf("wifi")>=0 || lower.indexOf("offline")>=0) return "网络未连接或连接失败";
@@ -7371,7 +7440,7 @@ static String menuItemCurrentValue(MenuItem item) {
   if (item == MenuServiceCheck) return infoHealthText();
   // Runtime-only switch: the debug server is off after every power cycle, so
   // this deliberately does NOT read or write the saved config.
-  if (item == MenuWebUi) return uiOnOff(debugWebRunning);
+  if (item == MenuWebUi) return debugWebRunning ? String("cam / ")+debugWebPassword : uiOnOff(false);
   return APP_VERSION;
 }
 
@@ -7429,16 +7498,13 @@ static String menuItemValuePreview(MenuItem item) {
 }
 
 static void drawMenuText(LGFX_Sprite* sprite, int x, int y, const String& text,
-                         int maxWidth = 188) {
-  const String line = fitTextMiddle(text, maxWidth);
-  const int centeredX = x + max<int>(0, (maxWidth - tft.textWidth(line)) / 2);
-  if (sprite) {
-    sprite->setCursor(centeredX, y);
-    sprite->print(line);
-  } else {
-    tft.setCursor(centeredX, y);
-    tft.print(line);
+                         int maxWidth = 188,unsigned slot=15,bool animate=true) {
+  lgfx::LGFXBase& canvas=sprite?static_cast<lgfx::LGFXBase&>(*sprite):static_cast<lgfx::LGFXBase&>(tft);
+  if(!animate) {
+    const String shown=fitText(text,maxWidth);
+    canvas.setCursor(x+max<int>(0,(maxWidth-canvas.textWidth(shown))/2),y);canvas.print(shown);return;
   }
+  camDrawMarquee(canvas,x,y,maxWidth,text,slot,true);
 }
 
 static String menuCategoryText(MenuItem item);
@@ -7470,6 +7536,7 @@ static uint8_t normalizedMenuScrollForIndex(uint8_t index) {
 
 static void drawMenuListAt(uint8_t topIndex, int yOffset,
                            int arrowX, uint8_t thumbScroll) {
+  if(menuRootReady)camMarqueeClear(menuRootSprite);
   UiStyle style = currentStyle();
   if (thumbScroll == 255) thumbScroll = menuScroll;
   const int listBottom = MENU_BODY_TOP + MENU_VISIBLE_ITEMS * MENU_ROW_HEIGHT;
@@ -7539,7 +7606,7 @@ static void drawMenuListAt(uint8_t topIndex, int yOffset,
     else tft.setTextColor(selected ? color : TFT_DARKGREY,
                            selected ? selectedCardColor : TFT_BLACK);
     drawMenuText(sprite, MENU_TEXT_X, titleY, menuItemTitle(menuItem),
-                 MENU_TEXT_WIDTH);
+                 MENU_TEXT_WIDTH,2+row*2,selected && yOffset==0);
     if (sprite) sprite->setTextColor(selected ? style.menuText : color,
                                      selected ? selectedCardColor : TFT_BLACK);
     else tft.setTextColor(selected ? style.menuText : color,
@@ -7550,7 +7617,7 @@ static void drawMenuListAt(uint8_t topIndex, int yOffset,
       else tft.setTextColor(modelColor,selected?selectedCardColor:TFT_BLACK);
     }
     drawMenuText(sprite, MENU_TEXT_X, valueY, menuItemCurrentValue(menuItem),
-                 MENU_TEXT_WIDTH);
+                 MENU_TEXT_WIDTH,3+row*2,selected && yOffset==0);
   }
   if (selectedArrowY > -10000) {
     if (target) {
@@ -7782,6 +7849,7 @@ static void drawPage2Body() {
   }
   if(!menuRootReady) return;
   auto& view=menuRootSprite;
+  camMarqueeClear(view);
   view.fillScreen(TFT_BLACK); view.setFont(&fonts::efontCN_16); view.setTextWrap(false);
   menuFrameComposing=true;
   syncOfflineState();
@@ -7798,36 +7866,37 @@ static void drawPage2Body() {
   const bool confirmingClear = menuItemAt(menuIndex) == MenuClearChat && clearChatConfirm;
   if (confirmingClear) {
     view.setTextColor(TFT_YELLOW, footerBg);
-    view.print(fitText(uiText("确定清空当前对话？", "Delete this conversation?", "Delete this conversation?"), 220));
+    camDrawMarquee(view,10,200,220,uiText("确定清空当前对话？", "Delete this conversation?", "Delete this conversation?"),12);
     view.setCursor(10, 218);
-    view.print(fitText(uiText("A:确认  B/C:取消", "A: confirm  B/C: cancel", "A: confirm  B/C: cancel"), 220));
+    camDrawMarquee(view,10,218,220,uiText("A:确认  B/C:取消", "A: confirm  B/C: cancel", "A: confirm  B/C: cancel"),13);
   } else if (chatStorageNotice) {
     view.setTextColor(TFT_ORANGE,footerBg);
-    view.print(fitText(uiText(chatSessionOnTf()?"TF会话未保存":"Flash会话未保存","Conversation not saved","Conversation not saved"),220));
+    camDrawMarquee(view,10,200,220,uiText(chatSessionOnTf()?"TF会话未保存":"Flash会话未保存","Conversation not saved","Conversation not saved"),12);
     view.setCursor(10,218);
-    view.print(fitText(uiText(chatSessionOnTf()?"检查原TF卡和空间后重试":"检查Flash空间，串口可重试","Check storage / retry via serial","Check storage / retry via serial"),220));
+    camDrawMarquee(view,10,218,220,uiText(chatSessionOnTf()?"检查原TF卡和空间后重试":"检查Flash空间，串口可重试","Check storage / retry via serial","Check storage / retry via serial"),13);
   } else if (wifiConnectFailed && !menuEditing) {
     view.setTextColor(TFT_YELLOW, footerBg);
-    view.print(fitText(uiText("Wi-Fi 连接失败：请选择网络", "Wi-Fi failed: pick a network", "Wi-Fi failed: pick a network"), 220));
+    camDrawMarquee(view,10,200,220,uiText("Wi-Fi 连接失败：请选择网络", "Wi-Fi failed: pick a network", "Wi-Fi failed: pick a network"),12);
     view.setCursor(10, 218);
-    view.print(fitText(uiText("也可使用串口 connect", "Or use serial: connect", "Or use serial: connect"), 220));
+    camDrawMarquee(view,10,218,220,uiText("也可使用串口 connect", "Or use serial: connect", "Or use serial: connect"),13);
   } else if (appState == AppState::Offline && !menuEditing) {
     view.setTextColor(TFT_ORANGE, footerBg);
-    view.print(fitText(uiText("当前离线：请选择 Wi-Fi 网络", "Offline: pick a Wi-Fi network", "Offline: pick a Wi-Fi network"), 220));
+    camDrawMarquee(view,10,200,220,uiText("当前离线：请选择 Wi-Fi 网络", "Offline: pick a Wi-Fi network", "Offline: pick a Wi-Fi network"),12);
     view.setCursor(10, 218);
-    view.print(fitText(uiText("A:选择  B:下一  C:上一", "A: select  B: next  C: prev", "A: select  B: next  C: prev"), 220));
+    camDrawMarquee(view,10,218,220,uiText("A:选择  B:下一  C:上一", "A: select  B: next  C: prev", "A: select  B: next  C: prev"),13);
   } else {
     const MenuItem item = menuItemAt(menuIndex);
-    const String preview = fitTextMiddle(menuItemValuePreview(item), 220);
+    const String preview = menuItemValuePreview(item);
     view.setTextColor(menuEditing ? TFT_GREEN : currentStyle().menuText, footerBg);
-    view.print(preview);
+    camDrawMarquee(view,10,200,220,preview,12);
     view.setCursor(10, 218);
     view.setTextColor(menuEditing ? TFT_GREEN : TFT_DARKGREY, footerBg);
-    view.print(fitText(menuItemControlHint(item), 220));
+    camDrawMarquee(view,10,218,220,menuItemControlHint(item),13);
   }
 
   menuFrameComposing=false; view.pushSprite(0,0);
 }
+
 static void animateMenuMove(uint8_t oldIndex, uint8_t oldScroll,
                             uint8_t newIndex, uint8_t newScroll,
                             int delta, bool fast) {
@@ -7991,24 +8060,30 @@ static String wifiInfoText() {
   return uiText("离线","OFFLINE","OFFLINE");
 }
 
+static LGFX_Sprite camInfoSprite(&tft);
+static bool camInfoReady=false;
 static void drawInfoPage() {
   uiPage = UiPage::Info;
-  tft.fillScreen(TFT_BLACK);
+  camInfoSprite.setPsram(true);camInfoSprite.setColorDepth(16);
+  if(!camInfoReady)camInfoReady=camInfoSprite.createSprite(240,240)!=nullptr;
+  lgfx::LGFXBase& view=camInfoReady?static_cast<lgfx::LGFXBase&>(camInfoSprite):static_cast<lgfx::LGFXBase&>(tft);
+  camMarqueeClear(view);view.setFont(&fonts::efontCN_16);view.setTextWrap(false);
+  view.fillScreen(TFT_BLACK);
   UiStyle style = currentStyle();
-  const uint16_t headerBg = tft.color565(12, 26, 40);
-  const uint16_t rowBg = tft.color565(12, 20, 30);
-  tft.fillRoundRect(4, 3, 232, 18, 5, headerBg);
-  tft.setTextColor(style.title, headerBg);
-  tft.setCursor(10, 4);
-  tft.print(uiText("信息 ", "信息 ", "Info ") + String(infoPageIndex + 1) + "/2");
+  const uint16_t headerBg = view.color565(12, 26, 40);
+  const uint16_t rowBg = view.color565(12, 20, 30);
+  view.fillRoundRect(4, 3, 232, 18, 5, headerBg);
+  view.setTextColor(style.title, headerBg);
+  view.setCursor(10, 4);
+  view.print(uiText("信息 ", "信息 ", "Info ") + String(infoPageIndex + 1) + "/2");
   String state = uiText("会话", "会话", "Chat ") + String(cfg.currentSession) +
                  (WiFi.status() == WL_CONNECTED ? uiText(" 在线", " online", " online") : uiText(" 离线", " offline", " offline"));
   state = fitText(state, 86);
-  tft.setTextColor(WiFi.status() == WL_CONNECTED ? TFT_GREEN : TFT_ORANGE, headerBg);
-  tft.setCursor(230 - tft.textWidth(state), 4);
-  tft.print(state);
+  view.setTextColor(WiFi.status() == WL_CONNECTED ? TFT_GREEN : TFT_ORANGE, headerBg);
+  view.setCursor(230 - view.textWidth(state), 4);
+  view.print(state);
 
-  if (!recording && !stoppingRecording && !camHttpUiActive) camRefreshSdUsage();
+  // SD usage is refreshed by idle maintenance, never by rendering.
   const uint8_t rowCount = infoPageIndex == 0 ? 6 : 7;
   String labels[7];
   String values[7];
@@ -8043,10 +8118,9 @@ static void drawInfoPage() {
   }
   int y = 26;
   for (uint8_t index = 0; index < rowCount; ++index) {
-    tft.fillRoundRect(5, y - 2, 230, 20, 4, rowBg);
-    tft.setTextColor(TFT_DARKGREY, rowBg);
-    tft.setCursor(10, y);
-    tft.print(fitText(labels[index], 52));
+    view.fillRoundRect(5, y - 2, 230, 20, 4, rowBg);
+    view.setTextColor(TFT_DARKGREY, rowBg);
+    camDrawMarquee(view,10,y,70,labels[index],index*2);
     uint16_t valueColor = style.menuText;
     if (infoPageIndex == 0) {
       if (index == 3) valueColor = WiFi.status() == WL_CONNECTED ? TFT_GREEN : TFT_ORANGE;
@@ -8060,26 +8134,23 @@ static void drawInfoPage() {
         else if (serviceCheckSummary.indexOf("OK") >= 0) valueColor = TFT_GREEN;
       }
     }
-    tft.setTextColor(valueColor, rowBg);
-    String value = values[index];
-    const int valueX = 68;
-    value = fitTextMiddle(value, 160);
-    tft.setCursor(valueX, y);
-    tft.print(value);
+    view.setTextColor(valueColor, rowBg);
+    camDrawMarquee(view,86,y,144,values[index],index*2+1);
     y += 24;
   }
-  tft.fillRoundRect(4, 197, 232, 39, 6, rowBg);
-  tft.drawRoundRect(4, 197, 232, 39, 6, style.track);
+  view.fillRoundRect(4, 197, 232, 39, 6, rowBg);
+  view.drawRoundRect(4, 197, 232, 39, 6, style.track);
   const String settingsHint = fitTextMiddle(uiText("A:菜单  B/C:翻页", "A:menu B/C:page", "A:menu B/C:page"), 220);
   const String homeHint = uiText("长按 A 返回首页", "Hold A: home", "Hold A: home");
-  tft.setTextColor(style.menuText, rowBg);
+  view.setTextColor(style.menuText, rowBg);
   // 16 px font: the two footer lines must be a full 16 px apart.  At 205/220
   // their em boxes overlapped by one pixel and the glyphs visually collided.
-  tft.setCursor(max(12, int((240 - tft.textWidth(settingsHint)) / 2)), 200);
-  tft.print(settingsHint);
-  tft.setCursor(max(12, int((240 - tft.textWidth(homeHint)) / 2)), 218);
-  tft.print(homeHint);
+  view.setCursor(max(12, int((240 - view.textWidth(settingsHint)) / 2)), 200);
+  view.print(settingsHint);
+  view.setCursor(max(12, int((240 - view.textWidth(homeHint)) / 2)), 218);
+  view.print(homeHint);
   finishPageTransition();
+  if(camInfoReady)camInfoSprite.pushSprite(0,0);
 }
 
 static void setState(AppState state, const String& detail) {
@@ -8099,6 +8170,7 @@ static void setState(AppState state, const String& detail) {
     footerStatusDetail = detail;
   }
   appState = state;
+  camDailyLog.event(state==AppState::Error?"error":"state",state==AppState::Error?camLogErrorClass(detail):"transition",unsigned(state),cfg.currentSession,heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   Serial.printf("[STATE] %s\n", detail.c_str());
   if (state == AppState::Error && detail.length()) {
     lastError = detail;
@@ -8125,17 +8197,18 @@ static void setState(AppState state, const String& detail) {
 
 static void clearVoiceDraft() {
   draftClearConfirm=false;draftEraseGesture.reset();
-  pendingSegments.clear();pendingQuestion="";transcript="";
+  if(!pendingSegments.empty())pendingSegments.pop_back();
   asrBestTranscript="";asrStableTranscript="";asrPartialTranscript="";
-  composingQuestion=false;appState=AppState::Idle;chatAutoScrollBottom=true;
-  markChatLinesDirty();drawPage1();
-  drawPage1Footer(uiText("语音草稿已清空","Voice draft cleared","Voice draft cleared"));
+  composingQuestion=!pendingSegments.empty();appState=AppState::Idle;chatAutoScrollBottom=true;
+  rebuildPendingQuestionFromSegments();transcript=pendingQuestion;
+  markChatLinesDirty();drawChatWindow(true);
+  drawPage1Footer(composingQuestion?draftEditFooter():uiText("最后一段草稿已删除","Last draft segment deleted","Last draft segment deleted"));
 }
 
 static String draftEditFooter() {
-  if(draftClearConfirm)return uiText("清空整段语音草稿？\nA确认 B取消 C继续删字","Clear all voice draft?\nA:yes B:no C:erase","Clear all voice draft?\nA:yes B:no C:erase");
+  if(draftClearConfirm)return uiText("删除最后一段语音草稿？\nA确认 B取消 C继续删字","Delete last voice segment?\nA:yes B:no C:erase","Delete last voice segment?\nA:yes B:no C:erase");
   const String altLang = cfg.asrEnglishMode ? "CN" : "EN";
-  return uiText("A发送 C删字 双C清空\n长A追加 长B:", "A:send C:erase 2C:clear\nHold A:add Hold B:", "A:send C:erase 2C:clear\nHold A:add Hold B:")+altLang;
+  return uiText("A发送 C删字 双C删段\n长A追加 长B:", "A:send C:erase 2C:segment\nHold A:add Hold B:", "A:send C:erase 2C:segment\nHold A:add Hold B:")+altLang;
 }
 
 static void showVoiceRetryHint(const String& detail) {
@@ -8806,33 +8879,77 @@ static String readJsonStringValue(const String& json, int keyPos) {
 }
 
 static String camBoundSearchQuery(const String& query);
+// Board-side candidate accounting: rows received vs rows kept after the URL/title
+// bounds, reported as candidates_returned/candidates_dropped_by_board.
+static unsigned camSearchDecodedRows=0,camSearchDecodedKept=0;
+static bool camCompactSearchResponse(const char* data,size_t size,String& output) {
+  output="";camSearchDecodedRows=0;camSearchDecodedKept=0;
+  JsonDocument filter(&camJsonAllocator),doc(&camJsonAllocator);
+  auto row=filter["results"][0].to<JsonObject>();
+  for(const char* key:{"title","url","summary","snippet","content","date"})row[key]=true;
+  if(deserializeJson(doc,data,size,DeserializationOption::Filter(filter)) ||
+      doc.overflowed() || !doc["results"].is<JsonArray>())return false;
+  camSearchDecodedRows=doc["results"].size();
+  JsonDocument compact(&camJsonAllocator);auto results=compact["results"].to<JsonArray>();
+  for(JsonObjectConst item:doc["results"].as<JsonArrayConst>()) {
+    const String url=item["url"]|"";
+    if(url.length()>512 || (!url.startsWith("https://") && !url.startsWith("http://")))continue;
+    String text=item["summary"]|"";if(!text.length())text=item["snippet"]|"";if(!text.length())text=item["content"]|"";
+    const String title=compactSearchSnippet(item["title"]|String(),180);
+    if(!title.length() && !text.length())continue;
+    auto dest=results.add<JsonObject>();dest["title"]=title;dest["url"]=url;
+    dest["summary"]=compactSearchSnippet(text,360);dest["date"]=truncateUtf8ToBytes(item["date"]|String(),40);
+    if(results.size()>=CAM_SEARCH_RESULTS_PER_QUERY)break;
+  }
+  if(compact.overflowed())return false;
+  camSearchDecodedKept=results.size();
+  serializeJson(compact,output);return output.length()>0;
+}
 static bool buildTavilyDigestFromJson(const String& resp, const String& query, String& digest) {
-  JsonDocument doc;if(deserializeJson(doc,resp) || !doc["results"].is<JsonArray>())return false;
+  JsonDocument doc(&camJsonAllocator);if(deserializeJson(doc,resp) || !doc["results"].is<JsonArray>())return false;
   digest="Search query: "+camBoundSearchQuery(query)+"\n";unsigned count=0;
   for(JsonObjectConst item:doc["results"].as<JsonArrayConst>()) {
-    const String url=item["url"] | "",title=item["title"] | "",content=item["content"] | "";
+    const String url=item["url"] | "",title=item["title"] | "";
+    // Search responses are pre-decoded to the compact shape (content -> summary),
+    // so accept every tolerated field rather than losing Tavily summaries.
+    String content=String(item["content"] | "");if(!content.length())content=String(item["summary"] | "");
+    if(!content.length())content=String(item["snippet"] | "");
     if(url.length()>512 || (!url.startsWith("https://") && !url.startsWith("http://")))continue;
     if(!title.length() && !content.length())continue;
     const String row=String(count+1)+". "+compactSearchSnippet(title,160)+"\n"+url+"\n"+compactSearchSnippet(content,480)+"\n";
-    if(digest.length()+row.length()>LLM_SEARCH_CONTEXT_MAX_BYTES)continue;
-    digest+=row;if(++count==3)break;
+    if(digest.length()+row.length()>CAM_SEARCH_DIGEST_MAX_BYTES)continue;
+    digest+=row;if(++count==CAM_SEARCH_RESULTS_PER_QUERY)break;
   }
   return count>0;
 }
 
 static String camSearchProviderName(){return cfg.searchProvider==1?String("DeepSeek"):cfg.searchProvider==2?String("H964"):String("Tavily");}
-static String camSearchKey(){return cfg.searchProvider==1?cfg.deepseekSearchKey:cfg.searchProvider==2?cfg.customSearchKey:cfg.tavilyApiKey;}
+static String camSearchKey(){
+  if(cfg.searchProvider==1){
+    if(cfg.deepseekSearchKey.length())return cfg.deepseekSearchKey;
+    // Official search and chat share Bearer auth. Never reuse a third-party key.
+    for(const auto& provider:providerProfiles) {
+      IatEndpoint endpoint;String url=provider.apiUrl;
+      if(!url.startsWith("https://"))continue;
+      url="wss://"+url.substring(8);
+      if(endpoint.parse(url) && endpoint.host=="api.deepseek.com" && endpoint.port==443 && provider.apiKey.length())return provider.apiKey;
+    }
+    return "";
+  }
+  return cfg.searchProvider==2?cfg.customSearchKey:cfg.tavilyApiKey;
+}
 static String camSearchEndpoint(){return cfg.searchProvider==1?String("https://api.deepseek.com/v1/tools/search"):cfg.searchProvider==2?cfg.customSearchUrl:cfg.searchApiUrl.length()?cfg.searchApiUrl:String("https://api.tavily.com/search");}
 static String camBoundSearchQuery(const String& query) {
   size_t at=0;unsigned count=0;while(at<query.length() && count<128){at+=utf8CharLen(query,at);++count;}return query.substring(0,at);
 }
 static void camBuildSearchRequest(JsonDocument& req,const String& query,uint8_t provider) {
   req["query"]=provider?camBoundSearchQuery(query):query;
-  if(provider){req["count"]=3;req["need_content"]=false;}
-  else{req["search_depth"]="basic";req["max_results"]=3;req["include_answer"]="basic";req["include_raw_content"]=false;req["auto_parameters"]=false;req["chunks_per_source"]=1;}
+  if(provider){req["count"]=CAM_SEARCH_RESULTS_PER_QUERY;req["need_content"]=false;}
+  else{req["search_depth"]="basic";req["max_results"]=CAM_SEARCH_RESULTS_PER_QUERY;req["include_answer"]=false;req["include_raw_content"]=false;req["auto_parameters"]=false;req["chunks_per_source"]=2;}
+  if(provider==2){req["response_format"]="compact";req["max_response_bytes"]=12288;}
 }
 static bool camBuildDeepseekDigest(const String& response,const String& query,String& digest) {
-  JsonDocument doc;auto error=deserializeJson(doc,response);if(error || !doc["results"].is<JsonArray>())return false;
+  JsonDocument doc(&camJsonAllocator);auto error=deserializeJson(doc,response);if(error || !doc["results"].is<JsonArray>())return false;
   digest="Search query: "+camBoundSearchQuery(query)+"\n";unsigned count=0;
   for(JsonObjectConst item:doc["results"].as<JsonArrayConst>()){
     String content=String(item["summary"] | "");if(!content.length())content=String(item["snippet"] | "");
@@ -8841,12 +8958,12 @@ static bool camBuildDeepseekDigest(const String& response,const String& query,St
     if(url.length()>512 || (url.length() && !url.startsWith("https://") && !url.startsWith("http://")))continue;
     if(!content.length() && !title.length())continue;
     String row=String(count+1)+". "+compactSearchSnippet(title,180)+"\n"+url+"\n";
-    if(digest.length()+row.length()+1>=LLM_SEARCH_CONTEXT_MAX_BYTES)continue;
-    const size_t room=min<size_t>(480,LLM_SEARCH_CONTEXT_MAX_BYTES-digest.length()-row.length()-1);
+    if(digest.length()+row.length()+1>=CAM_SEARCH_DIGEST_MAX_BYTES)continue;
+    const size_t room=min<size_t>(360,CAM_SEARCH_DIGEST_MAX_BYTES-digest.length()-row.length()-1);
     const String published=String(item["date"] | "");
     String dated=published.length()?"Published: "+truncateUtf8ToBytes(published,40)+"\n"+content:content;
     row+=compactSearchSnippet(dated,room)+"\n";
-    digest+=row;if(++count==3)break;
+    digest+=row;if(++count==CAM_SEARCH_RESULTS_PER_QUERY)break;
   }
   return count>0;
 }
@@ -8862,10 +8979,10 @@ static bool camFetchSearchPage(const String& url,String& excerpt) {
   http.setTimeout(8000);http.setConnectTimeout(5000);http.setUserAgent("curl/8.0.1 ESP32-CAM-VoiceAssistant/0.4.14");
   if(!(tls?http.begin(secure,endpoint):http.begin(plain,endpoint)))return false;
   http.addHeader("Content-Type","application/json");http.addHeader("Authorization","Bearer "+camSearchKey());
-  const int status=camRunHttpWithUi([&](){return http.POST(body);});CamSearchBody response;int copied=-1;
+  const int status=camRunHttpWithUi([&](){return http.POST(reinterpret_cast<uint8_t*>(const_cast<char*>(body.c_str())),body.length());});CamSearchBody response;int copied=-1;
   if(status==200 && http.getSize()<=int(CAM_SEARCH_BODY_LIMIT))copied=camRunHttpWithUi([&](){return http.writeToStream(&response);});
   http.end();if(status!=200 || copied<0 || response.rejected)return false;
-  JsonDocument doc;if(deserializeJson(doc,response.text) || !doc["content"].is<String>())return false;
+  JsonDocument doc(&camJsonAllocator);if(deserializeJson(doc,response.text.c_str(),response.text.length()) || !doc["content"].is<String>())return false;
   excerpt=truncateUtf8ToBytes(doc["content"].as<String>(),900);return excerpt.length()>0;
 }
 static void camMaybeFetchSearchPage(String& response,String& digest) {
@@ -8923,15 +9040,15 @@ static bool performTavilySearch(const String& query, String& digest, const Strin
       Serial.printf("[Tavily] request attempt %u/%u ", unsigned(attempt),
                     unsigned(TAVILY_HTTP_ATTEMPTS));
       Serial.println(effectiveQuery);
-      const int code = camRunHttpWithUi([&](){return http.POST(body);});
+      const int code = camRunHttpWithUi([&](){return http.POST(reinterpret_cast<uint8_t*>(const_cast<char*>(body.c_str())),body.length());});
       CamSearchBody response;
       const int bytes=http.getSize();int copied=-1;
       if(bytes<=int(CAM_SEARCH_BODY_LIMIT))copied=camRunHttpWithUi([&](){return http.writeToStream(&response);});
       const bool responseOk=bytes<=int(CAM_SEARCH_BODY_LIMIT) && copied>=0 && !response.rejected;
-      String resp=std::move(response.text);
       http.end();
+      String resp;const bool textOk=code==200?camCompactSearchResponse(response.text.c_str(),response.text.length(),resp):response.takeText(resp);
       Serial.printf("[Tavily] HTTP %d, %u bytes\n", code, unsigned(resp.length()));
-      if (!responseOk) {lastError=uiText("搜索响应过大或超时","Search response too large or timed out","Search response too large or timed out");return false;}
+      if (!responseOk || !textOk) {lastError=uiText("搜索响应超限、解析失败或超时","Search response limit, parse failure or timeout","Search response limit, parse failure or timeout");return false;}
       if (code >= 200 && code < 300) {
         if (cfg.searchProvider?camBuildDeepseekDigest(resp,effectiveQuery,digest):buildTavilyDigestFromJson(resp, effectiveQuery, digest)) {
           if(cfg.searchProvider)camMaybeFetchSearchPage(resp,digest);
@@ -8976,7 +9093,7 @@ static bool postLlmJson(const String& body, String& resp, const char* tag = "LLM
   // This client is local to one request; keep-alive cannot reuse it across calls.
   http.addHeader("Connection", "close");
   Serial.printf("[%s] request bytes=%u\n", tag, unsigned(body.length()));
-  int code = camRunHttpWithUi([&](){return http.POST(body);},true);
+  int code = camRunHttpWithUi([&](){return http.POST(reinterpret_cast<uint8_t*>(const_cast<char*>(body.c_str())),body.length());},true);
   if(code>0)camRunHttpWithUi([&](){resp=http.getString();return int(resp.length());},true);
   if (code < 0) {
     char tlsError[128]={};const int tlsCode=client.lastError(tlsError,sizeof(tlsError));
@@ -9485,7 +9602,22 @@ static bool camSelectSearchEvidence(const String& question, const String& raw,
 
 #include "cam_web_research.h"
 
+static void camWatchRecordingRelease() {
+  if(!recording || !recordingReleaseWatch || recordingStopRequested)return;
+  const unsigned key=recordingReleaseKey=='B'?1:0;
+  if(buttonReleases[key].load(std::memory_order_acquire)==recordingReleaseBaseline)return;
+  recordingStopRequested=true;
+  // Latch independently of the event queue/generation. Do not reenter the
+  // transport while its worker owns TLS; only bound capture at release time.
+  if(usesIatV2()) {
+    const uint32_t tail=uint32_t(MIC_SAMPLE_RATE)*ASR_TAIL_CAPTURE_MS/1000;
+    bufferedMic.finishAt(min<uint32_t>(bufferedMic.samples.load(std::memory_order_acquire)+tail,
+        uint32_t(MIC_SAMPLE_RATE)*camAsrRecordLimitMs(cfg.asrProvider==AsrProvider::CustomIat,MAX_RECORD_SECONDS)/1000));
+  }
+  camDailyLog.event("record","release_latched",key,bufferedMic.samples.load(),camIatLiveSentSamples);
+}
 static void camTickBusyUi() {
+  camWatchRecordingRelease();
   if(camWebRunning)camWebCancelled();else camPollVisionCancel();
   if(uiPage!=UiPage::Page1 || screenSleeping || cfg.clockMode || (appState!=AppState::Thinking && appState!=AppState::Recognizing && appState!=AppState::Listening))return;
   static uint32_t lastHeader=0,lastWait=0;
@@ -9493,7 +9625,9 @@ static void camTickBusyUi() {
   if(!lastHeader || now-lastHeader>=1000) {lastHeader=now;drawPage1TopLine();++camBusyHeaderTicks;}
   static uint32_t meterAt=0;
   if(recording && usesIatV2() && (!meterAt || now-meterAt>=100)) {
-    meterAt=now;drawRecordingFooter(bufferedMic.liveRms.load(std::memory_order_acquire));
+    meterAt=now;
+    if(recordingStopRequested)drawPage1Footer(uiText("正在识别...","Recognizing...","Recognizing..."));
+    else drawRecordingFooter(bufferedMic.liveRms.load(std::memory_order_acquire));
   }
   if(camLlmNetworkWaiting && (!lastWait || now-lastWait>=200)) {
     lastWait=now;
@@ -9561,7 +9695,7 @@ static String camWebMessageContext(const ChatMsg& message,bool includeEvidence) 
 static String buildLlmRequestBodyBudget(size_t skipMessageIndex, bool stream,
                                         const String& searchContext,
                                         size_t contextLimit, bool imageContext = false) {
-  JsonDocument req;
+  JsonDocument req(&camJsonAllocator);
   req["model"] = cfg.llmModelId;
   JsonArray messages = req["messages"].to<JsonArray>();
   String effectiveSystemPrompt =
@@ -9649,6 +9783,9 @@ static String buildLlmRequestBodyBudget(size_t skipMessageIndex, bool stream,
     }
   }
 
+  if(currentUserIndex<chatHistory.size())
+    contextLimit=max(contextLimit,effectiveSystemPrompt.length()+chatHistory[currentUserIndex].content.length()+64);
+  usedBytes=effectiveSystemPrompt.length();
   auto addContextEntry = [&](size_t idx, bool required) -> bool {
     if (idx >= chatHistory.size() || idx == skipMessageIndex ||
         !chatHistory[idx].role.length()) {
@@ -9658,25 +9795,25 @@ static String buildLlmRequestBodyBudget(size_t skipMessageIndex, bool stream,
 
     String visible = camWebMessageContext(chatHistory[idx], idx!=currentUserIndex || !searchContext.length());
     const size_t overhead = chatHistory[idx].role.length() + 32;
-    size_t contentLimit = visible.length();
+    size_t selectedLimit = visible.length();
     if (usedBytes >= contextLimit) {
-      contentLimit = 0;
+      selectedLimit = 0;
     } else {
       const size_t remaining = contextLimit - usedBytes;
       if (remaining <= overhead) {
         if (!required) return false;
-        contentLimit = 0;
+        selectedLimit = 0;
       } else {
-        contentLimit = min(contentLimit, remaining - overhead);
-        if (contentLimit < visible.length()) {
-          visible = truncateUtf8ToBytes(visible, contentLimit);
-          contentLimit = visible.length();
+        selectedLimit = min(selectedLimit, remaining - overhead);
+        if (selectedLimit < visible.length()) {
+          visible = truncateUtf8ToBytes(visible, selectedLimit);
+          selectedLimit = visible.length();
         }
       }
     }
-    if (!required && visible.length() && contentLimit == 0) return false;
-    contextEntries.push_back({idx, contentLimit, required});
-    const size_t added = overhead + contentLimit;
+    if (!required && visible.length() && selectedLimit == 0) return false;
+    contextEntries.push_back({idx, selectedLimit, required});
+    const size_t added = overhead + selectedLimit;
     usedBytes = (usedBytes > contextLimit - min(added, contextLimit))
                     ? contextLimit
                     : usedBytes + min(added, contextLimit);
@@ -9688,10 +9825,23 @@ static String buildLlmRequestBodyBudget(size_t skipMessageIndex, bool stream,
     // this as its isolated user/assistant pair and excludes older history.
     addContextEntry(currentUserIndex, true);
   }
+  // Image references are independent of optional text context. A large latest
+  // prompt or intervening long answer must not evict every older photo turn.
+  if(imageContext && !llmTestIsolation) {
+    size_t images=currentUserIndex<chatHistory.size()?chatHistory[currentUserIndex].images.size():0;
+    for(size_t i=chatHistory.size();i>0;--i) {
+      const size_t idx=i-1;const auto& message=chatHistory[idx];
+      if(idx==currentUserIndex || idx==skipMessageIndex || message.role!="user" || message.images.empty() ||
+          images+message.images.size()>CAM_CONTEXT_IMAGE_LIMIT)continue;
+      if(addContextEntry(idx,true))images+=message.images.size();
+    }
+  }
   if (!llmTestIsolation) {
     for (size_t i = chatHistory.size(); i > 0; --i) {
       const size_t idx = i - 1;
       if (idx == skipMessageIndex || idx == currentUserIndex) continue;
+      bool selected=false;for(const auto& entry:contextEntries)if(entry.index==idx){selected=true;break;}
+      if(selected)continue;
       addContextEntry(idx, false);
     }
   }
@@ -9745,12 +9895,16 @@ static String buildLlmRequestBodyBudget(size_t skipMessageIndex, bool stream,
   req["stream"] = stream;
   camApplyLlmPolicy(req,cfg.llmModelId,cfg.llmApiUrl,cfg.enableThinking,false,cfg.deepseekThinkingLevel);
 
+#if defined(ARDUINO_ARCH_ESP32)
+  String body=camPsramBuffer(measureJson(req));
+#else
   String body;
+#endif
   serializeJson(req, body);
   // A failed allocation shows up either as an overflowing document or as an
   // empty serialization.  Report it so the caller can retry with less context
   // rather than handing a truncated body to the provider.
-  if (req.overflowed() || !body.length()) {
+  if (req.overflowed() || !body.length() || body.length()!=measureJson(req)) {
     Serial.printf("[LLM] context build failed at %u bytes (overflowed=%d)\n",
                   unsigned(contextLimit), req.overflowed() ? 1 : 0);
     return "";
@@ -9855,7 +10009,12 @@ static bool camPollVisionCancel() {
 #include "cam_stream_reveal.h"
 class LlmSseSink : public Stream {
  public:
-  explicit LlmSseSink(size_t assistantIndex,uint32_t requestStartedAt=0) : assistantIndex_(assistantIndex) {
+  explicit LlmSseSink(size_t assistantIndex,uint32_t requestStartedAt=0) : assistantIndex_(assistantIndex)
+#if defined(ARDUINO_ARCH_ESP32)
+    , line_(camPsramBuffer(LLM_SSE_LINE_MAX_BYTES+1))
+    , answer_(camPsramBuffer(LLM_VISIBLE_REPLY_MAX_BYTES+LLM_SSE_LINE_MAX_BYTES+512))
+#endif
+  {
     startedAt_ = requestStartedAt?requestStartedAt:millis();
     camStreamRevealSkipRequested=false;
     // Reserve the buffers used by the visible stream once.  More importantly,
@@ -9864,6 +10023,9 @@ class LlmSseSink : public Stream {
     fallback_.reserve(1024);
     line_.reserve(1024);
     answer_.reserve(4096);
+#if defined(ARDUINO_ARCH_ESP32)
+    Serial.printf("[LLM-BUFFERS] line_external=%u answer_external=%u\n",unsigned(esp_ptr_external_ram(line_.c_str())),unsigned(esp_ptr_external_ram(answer_.c_str())));
+#endif
     sseFilter_["choices"][0]["delta"]["content"] = true;
     // `finish_reason` is a sibling of `delta`, not a member of it.  Filtering it
     // under delta dropped the field, so done_ could only ever be set by the
@@ -9987,7 +10149,8 @@ class LlmSseSink : public Stream {
     const size_t begin=foldPrefixBytes_?foldPrefixBytes_:1;
     if(cut>begin && !reasoningArchive_.append(answer_.c_str()+begin,cut-begin))reasoningArchiveFull_=true;
     const String prefix=String(RICH_THINKING_TOGGLE)+uiText("[流式显示最新思考，结束后折叠长段]\n","[Live reasoning tail; long archive folded on completion]\n","[Live reasoning tail; long archive folded on completion]\n");
-    answer_=prefix+answer_.substring(cut);foldPrefixBytes_=prefix.length();
+    const String tail=answer_.substring(cut);
+    answer_.remove(0);answer_+=prefix;answer_+=tail;foldPrefixBytes_=prefix.length();
     visibleLen_=answer_.length(); // Folding moves the live window; never retype old reasoning.
     layoutVisibleLen_=size_t(-1);
   }
@@ -10055,7 +10218,9 @@ class LlmSseSink : public Stream {
       changed = true;
     }
     if(answer_.length()>LLM_VISIBLE_REPLY_MAX_BYTES) {
-      answer_=truncateUtf8ToBytes(answer_,LLM_VISIBLE_REPLY_MAX_BYTES);
+      size_t end=LLM_VISIBLE_REPLY_MAX_BYTES;
+      while(end && (uint8_t(answer_[end])&0xc0)==0x80)--end;
+      answer_.remove(end);
       outputLimited_=true;done_=true;
     }
     if (changed) updateUi(false);
@@ -10321,8 +10486,8 @@ static bool readHttpByte(NetworkClient* stream, uint8_t& ch,
     if (camPollVisionCancel()) return false;
     if (absoluteDeadline && int32_t(millis() - absoluteDeadline) >= 0) return false;
     if (stream && stream->available()) {
-      ch = uint8_t(stream->read());
-      return true;
+      const int value=stream->read();
+      if(value>=0){ch=uint8_t(value);return true;}
     }
     if (stream && !stream->connected()) return false;
     // A 1 ms poll loop makes the TLS record layer wait on our schedule, and
@@ -10349,21 +10514,23 @@ static bool readHttpLine(NetworkClient* stream, String& line,
   while (millis() - started < timeoutMs) {
     if (camPollVisionCancel()) return false;
     if (absoluteDeadline && int32_t(millis() - absoluteDeadline) >= 0) {
-      return line.length() > 0;
+      return false; // An incomplete chunk header must never be parsed.
     }
     if (stream && stream->available()) {
-      char ch = char(stream->read());
+      const int value=stream->read();if(value<0)continue;
+      char ch = char(value);
       if (ch == '\n') return true;
       if (ch != '\r') line += ch;
       if(line.length()>128)return false;
       continue;
     }
+    if(stream && !stream->connected())return false;
     if (sink) sink->pumpUi(false);
     else tickLlmWaitingAnimation(false);
     delay(1);
     yield();
   }
-  return line.length() > 0;
+  return false;
 }
 
 static int readLlmBodyToSink(HTTPClient& http, LlmSseSink& sink,
@@ -10501,7 +10668,7 @@ static bool askLLMStreamOnce(size_t assistantIndex, const String& searchContext,
   // our idle budget, so a slow chunk looks like a dead socket and truncates
   // the stream.  Keep the socket timeout just under the idle budget and let
   // readHttpByte() own the timeout policy.
-  client.setTimeout(LLM_STREAM_IDLE_TIMEOUT_MS / 1000);
+  client.setTimeout(1000); // NetworkClient uses milliseconds, not seconds.
   HTTPClient http;
   const uint32_t timeoutMs = searchContext.length() ? LLM_SEARCH_HTTP_TIMEOUT_MS : LLM_TIMEOUT_MS;
   http.setTimeout(timeoutMs);http.setConnectTimeout(min<uint32_t>(timeoutMs,12000));
@@ -10524,7 +10691,8 @@ static bool askLLMStreamOnce(size_t assistantIndex, const String& searchContext,
 
   if(!body.length()){lastError="LLM request allocation failed";return false;}
   const uint32_t requestStartedAt=millis();
-  int code = camRunHttpWithUi([&](){return http.sendRequest("POST", body);},true);
+  int code = camRunHttpWithUi([&](){return http.sendRequest("POST",reinterpret_cast<uint8_t*>(const_cast<char*>(body.c_str())),body.length());},true);
+  body=static_cast<const char*>(nullptr); // Arduino String() move retains capacity; nullptr releases it.
   if (code < 0) {
     char tlsError[128]={};const int tlsCode=client.lastError(tlsError,sizeof(tlsError));
     Serial.printf("[LLM] stream error: %s TLS=%d %s internal=%u largest=%u wifi=%d\n",http.errorToString(code).c_str(),tlsCode,tlsError,unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),int(WiFi.status()));
@@ -10707,7 +10875,7 @@ static bool askAndStoreChat(String question, bool forceSearch) {
       setState(AppState::Error, lastError);
       return false;
     }
-    return camAskAndStoreVision(question);
+    return camAskAndStoreVision(std::move(question));
   }
   transientSearchResult = "";
   if (chatSessionOnTf() && !chatStorageReady()) {setState(AppState::Error,lastError);return false;}
@@ -10865,6 +11033,9 @@ static void startRecording() {
     camOpenDecision();
     return;
   }
+  if(!initMic()){setState(AppState::Error,"I2S mic init failed; retry recording");return;}
+  // Idle camera prewarming must not compete with microphone/TLS allocations.
+  if(camCameraReady){esp_camera_deinit();camCameraReady=false;}
   if(usesIatV2()) {
     recordingFooterRms=0;
     camBufferedIatLanguage = iatLanguage();
@@ -10879,11 +11050,12 @@ static void startRecording() {
     }
     recording=true;stoppingRecording=false;recordStartedAt=millis();
     camIatLiveSentSamples=0;
+    camDailyLog.event("record","capture_started",cfg.currentSession,unsigned(cfg.asrProvider),capacity*2);
     transcript=pendingQuestion;
     setState(AppState::Listening,uiText("正在连接语音，已开始录音","Connecting ASR; already recording","Connecting ASR; already recording"));
     const uint32_t connectStarted=millis();
     const bool customLive=cfg.asrProvider==AsrProvider::CustomIat;
-    const bool connected=connectWifi() && camRunHttpWithUi([](){return startAsrSession()?1:0;})==1;
+    const bool connected=camAcquireModelTransport() && connectWifi() && camRunHttpWithUi([](){return startAsrSession()?1:0;})==1;
     asrWsConnectMs=millis()-connectStarted;
     if(!connected) {
       bufferedMic.cancel();bufferedMic.release();recording=false;
@@ -10891,7 +11063,9 @@ static void startRecording() {
     }
     transientSearchResult="";lastFailedQuestion="";lastFailedUseSearch=false;
     transcript=pendingQuestion;
-    setState(AppState::Listening,uiText("请说话，松开 ","Speak; release ","Speak; release ")+String(recordingReleaseKey)+uiText(" 结束"," to finish"," to finish"));
+    camWatchRecordingRelease();
+    setState(AppState::Listening,recordingStopRequested?uiText("正在识别...","Recognizing...","Recognizing..."):
+        uiText("请说话，松开 ","Speak; release ","Speak; release ")+String(recordingReleaseKey)+uiText(" 结束"," to finish"," to finish"));
     Serial.printf("[MIC-CAPTURE] started shift=%d capacity_bytes=%u limit_ms=%lu network_deferred=0 streaming=1 body_limit_ms=%lu\n",MIC_SAMPLE_SHIFT,unsigned(capacity*2),(unsigned long)limitMs,
         (unsigned long)camAsrLiveBodyLimitMs(customLive,MAX_RECORD_SECONDS,ASR_TAIL_CAPTURE_MS));
     return;
@@ -10965,6 +11139,7 @@ static void startRecordingWithLanguage(bool englishMode) {
   cfg.xfyunLanguage = savedXfyunLanguage;
   cfg.xfyun2Language = savedXfyun2Language;
   cfg.customIatLanguage = savedCustomLanguage;
+  if(!recording){recordingReleaseWatch=false;recordingStopRequested=false;}
 }
 
 static void sendTailAudio(uint32_t durationMs) {
@@ -10984,16 +11159,18 @@ static void sendTailAudio(uint32_t durationMs) {
 
 static void stopRecordingAndAnswer() {
   if (stoppingRecording) return;
+  const bool alreadyBoundAtRelease=recordingStopRequested;
+  recordingReleaseWatch=false;recordingStopRequested=false;
   stoppingRecording = true;
   recording = false;
   recordingReleaseKey = 'A';
-  setState(AppState::Recognizing, uiText("正在结束录音...","Finishing recording...","Finishing recording..."));
+  setState(AppState::Recognizing, uiText("正在识别...","Recognizing...","Recognizing..."));
   if(usesIatV2()) {
     const bool customLive=cfg.asrProvider==AsrProvider::CustomIat;
     const uint32_t tailSamples=uint32_t(MIC_SAMPLE_RATE)*ASR_TAIL_CAPTURE_MS/1000;
-    if(customLive)bufferedMic.finishAt(min<uint32_t>(bufferedMic.samples.load(std::memory_order_acquire)+tailSamples,
+    if(customLive && !alreadyBoundAtRelease)bufferedMic.finishAt(min<uint32_t>(bufferedMic.samples.load(std::memory_order_acquire)+tailSamples,
         uint32_t(MIC_SAMPLE_RATE)*CUSTOM_IAT_MAX_RECORD_SECONDS));
-    else bufferedMic.stopAfter(tailSamples);
+    else if(!alreadyBoundAtRelease)bufferedMic.stopAfter(tailSamples);
     const uint32_t tailStarted=millis();
     while(!bufferedMic.wait(20) && millis()-tailStarted<ASR_TAIL_CAPTURE_MS+1000) tickLlmWaitingAnimation(false);
     if(!bufferedMic.good()) {
@@ -11417,6 +11594,13 @@ static String normalizeCommandSpelling(String line) {
   return line;
 }
 
+static bool camLogCommand(const String& line) {
+  if(line=="log on"){camDailyLog.enabled=true;Serial.println("[LOG] enabled; structured diagnostics only");return true;}
+  if(line=="log off"){camDailyLog.enabled=false;Serial.println("[LOG] disabled");return true;}
+  if(line=="log flush"){camDailyLog.tick(camSdReady,!recording && !stoppingRecording && !asrSessionActive && !camPhotoUiActive() && appState!=AppState::Thinking,true);}
+  else if(line!="log status")return false;
+  Serial.printf("[LOG] enabled=%d sd=%d pending=%u written=%lu dropped=%lu io_failures=%lu path=/logs/YYYYMMDD.log cap=1048576 no_credentials=1 no_chat_text=1\n",camDailyLog.enabled,camSdReady,camDailyLog.pending(),(unsigned long)camDailyLog.written,(unsigned long)camDailyLog.dropped,(unsigned long)camDailyLog.ioFailures);return true;
+}
 #include "button_sampler.h"
 #include "cam_commands.h"
 #include "cam_media_delete.h"
@@ -11426,6 +11610,7 @@ static String normalizeCommandSpelling(String line) {
 #include "cam_question_ui.h"
 #include "service_monitor.h"
 static bool camAcquireModelTransport() {
+  if(!camPhotoUiActive() && camCameraReady)camStopPreviewCamera();
   if(!serviceProbe)return true;
   cancelServiceProbe();
   const AppState previous=appState;appState=AppState::Thinking;
@@ -11446,10 +11631,24 @@ static bool camAcquireModelTransport() {
   Serial.printf("[NET-OWNER] health released wait_ms=%lu internal=%u largest=%u\n",(unsigned long)(millis()-began),unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
   return true;
 }
+static bool camWaitForLocalCamera(String& error) {
+  if(camAcquireModelTransport())return true;
+  error=lastError;return false;
+}
 
+static void camPhotoIdleWarmTick() {
+  static bool attempted=false;
+  if(attempted || (!camPhotoOnly && !camVisionEnabled) || millis()<3000 || millis()-lastInteractionAt<1500 ||
+      uiPage!=UiPage::Page1 || screenSleeping || recording || stoppingRecording || asrSessionActive ||
+      camPhotoUiActive() || composingQuestion || serviceProbe || appState==AppState::Thinking)return;
+  attempted=true;const uint32_t began=millis();String error;
+  camFrameSize=FRAMESIZE_UXGA;const bool ok=camInitCamera(error);
+  camDailyLog.event("camera",ok?"idle_init_ok":"idle_init_failed",millis()-began,ESP.getFreeHeap());
+  Serial.printf("[CAM-IDLE-INIT] ok=%d elapsed_ms=%lu\n",ok,(unsigned long)(millis()-began));
+}
 static void camMediaIndexWarmTick() {
   static uint32_t last=0;if(millis()-last<20)return;last=millis();
-  if(!camSdReady || camPhotoUiActive() || recording || stoppingRecording || asrSessionActive || appState==AppState::Thinking || serviceProbe)return;
+  if(!camSdReady || camPhotoUiActive() || recording || stoppingRecording || asrSessionActive || appState==AppState::Thinking)return;
   for(unsigned kind=0;kind<2;++kind) {
     auto& cache=kind?camVideoIndexCache:camPhotoIndexCache;
     if(cache.valid && cache.revision==camMediaCacheRevision(cache))continue;
@@ -11463,7 +11662,7 @@ static void camMediaIndexWarmTick() {
     camPhotoSequence=max(camPhotoSequence,camPhotoIndexCache.maxOrder);
     camPhotoSequence=max(camPhotoSequence,camVideoIndexCache.maxOrder);
     // Caches retain only the newest 200; their ordering prioritizes greatest sequence.
-    camPhotoSequenceReady=true;
+    camPhotoSequenceReady=true;camStoreMediaSequence();
   }
   camAlbumCoverWarmTick();
 }
@@ -11509,7 +11708,7 @@ static void camTestChat(const String& question,unsigned visionRounds=0,bool scre
     chatAutoScrollBottom=false;setChatScrollRow(assistantRow);
     Serial.println("[TESTCHAT-SCREEN] actual_model=1 frame_after_response=1 no_history_write=1");camExportChatScreen();
   }
-  Serial.printf("[TESTCHAT] ok=%d queries=%u found=%u read=%u evidence=%u no_history_write=1\n",ok,camWebStats.queries,camWebStats.found,camWebStats.pagesRead,unsigned(camLastSearchSources.length()));
+  Serial.printf("[TESTCHAT] ok=%d queries=%u candidates=%u dropped=%u found=%u read=%u evidence=%u no_history_write=1\n",ok,camWebStats.queries,camWebStats.returned,camWebStats.dropped,camWebStats.found,camWebStats.pagesRead,unsigned(camLastSearchSources.length()));
   camValidationMode=false;chatHistory=std::move(saved);chatHistoryBytes=bytes;chatHistoryPrefixBytes=prefix;chatHistoryReadIncomplete=incomplete;
   if(visionRounds)camReleasePhoto();
   chatRollingSummary=summary;chatRollingSummaryMsgs=summaryMessages;chatRollingWebEvidence=std::move(evidence);chatRollingWebTrace=std::move(trace);
@@ -11517,7 +11716,87 @@ static void camTestChat(const String& question,unsigned visionRounds=0,bool scre
   markChatLinesDirty();drawPage1();
 }
 
+static void camAuditChatGlyphs() {
+  uint32_t missing=0,replacements=0,shown=0;
+  for(const auto& message:chatHistory) {
+    const auto& text=message.content;const char* bytes=text.c_str();
+    for(size_t at=0;at<text.length();) {
+      const uint8_t lead=uint8_t(bytes[at]);
+      const size_t n=min<size_t>(text.length()-at,lead<0x80?1:((lead&0xe0)==0xc0?2:((lead&0xf0)==0xe0?3:4)));
+      char token[5]={};memcpy(token,bytes+at,n);
+      const uint32_t cp=utf8DecodeAt(String(token),0,n);at+=n;
+      if(cp==0xfffd)++replacements;
+      if(cp<128 || scienceGlyph(cp))continue;
+      lgfx::FontMetrics metrics={};
+      if(cp>0xffff || !fonts::efontCN_16.updateFontMetric(&metrics,uint16_t(cp))) {
+        ++missing;if(shown++<32)Serial.printf("[GLYPH-MISSING] U+%04lx\n",(unsigned long)cp);
+        if(shown<=32)camDailyLog.event("glyph","unsupported",cp,cfg.currentSession);
+      }
+    }
+  }
+  Serial.printf("[GLYPH-AUDIT] session=%u missing=%lu replacement_chars=%lu no_chat_text=1\n",cfg.currentSession,(unsigned long)missing,(unsigned long)replacements);
+}
+static void camSearchProbe(const String& args) {
+  if(recording || stoppingRecording || asrSessionActive || composingQuestion || camPhotoUiActive() || appState==AppState::Thinking){Serial.println("[SEARCH-PROBE] idle without drafts required");return;}
+  const int split=args.indexOf(' ');const String kind=split<0?args:args.substring(0,split);String query="ESP32-S3 Espressif";
+  if(split>=0 && !base64DecodeString(args.substring(split+1),query)){Serial.println("[SEARCH-PROBE] invalid base64 query");return;}
+  const uint8_t provider=kind=="deepseek"?1:kind=="custom"?2:kind=="tavily"?0:255;
+  if(provider==255)return;
+  if(!camAcquireModelTransport())return;
+  const uint8_t saved=cfg.searchProvider;const AppState state=appState;
+  const auto assistant=camWebAssistant;const String detail=footerStatusDetail;
+  cfg.searchProvider=provider;camWebStarted=millis();camWebWasCancelled=false;camWebRunning=true;camWebAssistant=size_t(-1);appState=AppState::Thinking;
+  const uint32_t began=millis();String digest;const bool ok=camWebSearch(query,query,digest);
+  std::vector<CamWebSource> sources;if(ok)camWebAddDigest(digest,sources);
+  Serial.printf("[SEARCH-PROBE] provider=%s configured=%d ok=%d http=%d sources=%u elapsed_ms=%lu no_history_write=1\n",kind.c_str(),camSearchKey().length()>0,ok,camWebLastHttp,unsigned(sources.size()),(unsigned long)(millis()-began));
+  if(!ok)Serial.println("[SEARCH-PROBE-ERROR] "+camWebFailure);
+  camWebRunning=false;camWebAssistant=assistant;cfg.searchProvider=saved;appState=state;footerStatusDetail=detail;drawPage1();
+}
+// USB ownership gate precedes every command that could touch TF.
+#include "cam_usb_storage.h"
 static void handleCommand(String line) {
+  if(camUsbCommand(line))return;
+  if(camUsbActive){Serial.println("[USB-TF] busy: safely eject, then usb off");return;}
+
+  if(line=="marquee status") {
+    for(unsigned i=0;i<16;++i) {
+      const auto& paint=camMarqueePaints[i];
+      if(paint.canvas && camMarquees[i].measured>paint.width)
+        Serial.printf("[MARQUEE] slot=%u offset=%d overflow=%d age_ms=%lu\n",i,paint.offset,camMarquees[i].measured-paint.width,(unsigned long)(millis()-camMarquees[i].began));
+    }
+    return;
+  }
+  if(line.startsWith("fetchprobe ")) {
+    if(recording || stoppingRecording || asrSessionActive || composingQuestion || camPhotoUiActive() || appState==AppState::Thinking)return;
+    const String args=line.substring(11);const int split=args.indexOf(' ');
+    if(split<0)return;
+    const String kind=args.substring(0,split),url=args.substring(split+1);
+    const uint8_t provider=kind=="custom"?2:kind=="deepseek"?1:255;
+    if(provider==255 || url.length()>512 || (!url.startsWith("https://") && !url.startsWith("http://")))return;
+    if(!camAcquireModelTransport())return;
+    const uint8_t saved=cfg.searchProvider;const AppState state=appState;
+    cfg.searchProvider=provider;camWebStarted=millis();camWebWasCancelled=false;camWebRunning=true;appState=AppState::Thinking;
+    CamWebSource source;source.url=url;const bool ok=camWebFetch(source);
+    Serial.printf("[FETCH-PROBE] provider=%s ok=%d excerpt_bytes=%u no_history_write=1\n",kind.c_str(),ok,unsigned(source.text.length()));
+    camWebRunning=false;cfg.searchProvider=saved;appState=state;drawPage1();return;
+  }
+
+  if(line.startsWith("ui find64 ")){
+    String text;if(!base64DecodeString(line.substring(10),text) || !text.length() || !camChatScreenshotReady())return;
+    drawChatWindow(true);
+    for(size_t i=0;i<chatLines.size();++i)if(chatLines[i].indexOf(text)>=0){chatAutoScrollBottom=false;setChatScrollRow(i?i-1:0);drawPage1();Serial.printf("[UI-FIND] row=%u no_history_write=1\n",unsigned(i));return;}
+    Serial.println("[UI-FIND] no matching visible text");return;
+  }
+  if(line=="uitest clockboot"){
+    if(recording || asrSessionActive || appState==AppState::Thinking)return;
+    const bool clock=cfg.clockMode;const AppState state=appState;const String detail=footerStatusDetail;
+    cfg.clockMode=true;appState=AppState::Boot;footerStatusDetail=uiText("正在连接已保存的Wi-Fi网络...","Connecting to saved Wi-Fi network...","Connecting to saved Wi-Fi network...");
+    drawClockPage(true);drawPage1Footer(footerStatusDetail);camExportSprite(clockSprite);
+    cfg.clockMode=clock;appState=state;footerStatusDetail=detail;drawPage1();return;
+  }
+  if(line.startsWith("searchprobe ")){camSearchProbe(line.substring(12));return;}
+  if(camLogCommand(line))return;
+  if(line=="ui glyph audit"){camAuditChatGlyphs();return;}
   if(line=="scroll status") {
     Serial.printf("[SCROLL] current=%ld target=%ld lead=%ld hold=%d frames=%lu max_draw_ms=%lu max_frame_ms=%lu pending_keys=%u\n",(long)chatScrollPixels,(long)chatScrollTargetPixels,(long)(chatScrollTargetPixels-chatScrollPixels),chatScrollHoldDir,(unsigned long)chatScrollFrames,(unsigned long)chatScrollMaxDrawMs,(unsigned long)chatScrollMaxFrameMs,buttonEvents?unsigned(uxQueueMessagesWaiting(buttonEvents)):0);return;
   }
@@ -12100,7 +12379,7 @@ static void handleGeneralCommand(String line) {
     const AppState savedState=appState;
     const uint32_t start=millis();
     asrWsConnectMs=asrUploadMs=asrFinalWaitMs=0;asrSentPcmBytes=0;lastError="";
-    if(!bufferedMic.begin(MIC_I2S_PORT,micEvents,camMicCapacitySamples(MIC_SAMPLE_RATE,uint32_t(duration),0),MIC_SAMPLE_SHIFT)) { Serial.println("[MIC-CHECK] FAIL allocation/task");return; }
+    if(!initMic() || !bufferedMic.begin(MIC_I2S_PORT,micEvents,camMicCapacitySamples(MIC_SAMPLE_RATE,uint32_t(duration),0),MIC_SAMPLE_SHIFT)) { Serial.println("[MIC-CHECK] FAIL allocation/task");return; }
     setState(AppState::Listening,uiText("麦克风测试录音中","Microphone test recording","Microphone test recording"));
     bufferedMic.finishAt(uint32_t(duration)*MIC_SAMPLE_RATE/1000);
     uint32_t uiAt=0;
@@ -13314,8 +13593,10 @@ static void handleGeneralCommand(String line) {
 }
 
 static void pollSerial() {
+  static bool discardLine=false;
   while (Serial.available()) {
     char c = Serial.read();
+    if(discardLine){if(c=='\n')discardLine=false;continue;}
     if (c == '\r') continue;
     if (c == '\n') {
       handleCommand(serialLine);
@@ -13323,7 +13604,8 @@ static void pollSerial() {
     } else {
       serialLine += c;
       if (serialLine.length() > SERIAL_LINE_MAX_BYTES) {
-        Serial.println("Command too long; dropped.");
+        Serial.println("Command too long; entire line dropped, confirmation canceled.");
+        discardLine=true;camUsbEditPending=false;
         serialLine = "";
       }
     }
@@ -13646,6 +13928,10 @@ static WebServer debugWeb(80);
 
 #include "debug_page.h"
 
+static String camHtmlEscape(const String& value) {
+  String result=value;result.replace("&","&amp;");result.replace("<","&lt;");
+  result.replace(">","&gt;");result.replace("\"","&quot;");result.replace("'","&#39;");return result;
+}
 static void debugWebSendStatus() {
   String out = "版本 " + String(APP_VERSION) + " / " + String(APP_BUILD_DATE) + "\n";
   out += "IP " + WiFi.localIP().toString() + "  RSSI " + String(WiFi.RSSI()) + " dBm\n";
@@ -13663,28 +13949,42 @@ static void debugWebSendSlots() {
            maskWifiSecret(wifiPassSlots[i - 1]) + "</div>";
   }
   for (const WifiPassMap& entry : wifiPassMaps) {
-    out += "<div class='slot'><b>" + entry.ssid + "</b>→ 槽 " + String(entry.slot) +
+    out += "<div class='slot'><b>" + camHtmlEscape(entry.ssid) + "</b>→ 槽 " + String(entry.slot) +
            "</div>";
   }
   debugWeb.send(200, "text/html; charset=utf-8", out);
 }
 
 static void debugWebAsk() {
-  const String question = debugWeb.arg("q");
-  if (!question.length()) {
-    debugWeb.send(400, "text/plain; charset=utf-8", "缺少 q 参数");
-    return;
+  String question=debugWeb.arg("q");question.trim();
+  if(!question.length()){debugWeb.send(400,"text/plain; charset=utf-8","请输入问题 / Question required");return;}
+  if(question.length()>16384){debugWeb.send(413,"text/plain; charset=utf-8","问题过长，最多 16384 UTF-8 字节 / Question exceeds 16384 bytes");return;}
+  if(recording || stoppingRecording || asrSessionActive || appState==AppState::Thinking || camPhotoUiActive()) {
+    debugWeb.send(409,"text/plain; charset=utf-8","设备忙，请先结束当前操作 / Device busy");return;
   }
-  Serial.printf("[WebUI] ask: %s\n", question.c_str());
-  // Blocks for the duration of the model call; acceptable for a debug page and
-  // it drives the on-device display the same way a button press would.
-  askAndStoreChat(question, false);
+  if(composingQuestion && pendingQuestion.length() && pendingQuestion!=question){
+    debugWeb.send(409,"text/plain; charset=utf-8","板端已有草稿，请先发送或清空；未覆盖原草稿 / Existing draft retained");return;
+  }
+  camDailyLog.event("web_ask","accepted",question.length(),cfg.currentSession,camQuestionPhotoCount());
+  // Make Web and panel agree even when Web was opened from MENU/clock mode.
+  screenSleeping=false;applyBrightness();cfg.clockMode=false;uiPage=UiPage::Page1;
+  transientSearchResult="";chatAutoScrollBottom=true;
+  // Publish the accepted question before transport/model/image validation. On
+  // early failure it remains an editable on-panel draft instead of disappearing.
+  pendingQuestion=question;pendingSegments.clear();pendingSegments.push_back(question);
+  transcript="";composingQuestion=true;
+  if(pendingQuestion.length()!=question.length() || pendingSegments.back().length()!=question.length()) {
+    lastError="Web question draft allocation failed";camDailyLog.event("web_ask","draft_allocation_failed",question.length());
+    debugWeb.send(503,"text/plain; charset=utf-8",uiErrorText(lastError));return;
+  }
+  markChatLinesDirty();drawChatWindow(true);
+  const bool ok=askAndStoreChat(question,false);
   String answer;
-  if (!chatHistory.empty() && chatHistory.back().role == "assistant") {
-    answer = String(chatHistory.back().content);
-  }
-  if (!answer.length()) answer = lastError.length() ? lastError : String("(无回复)");
-  debugWeb.send(200, "text/plain; charset=utf-8", makeDisplaySafe(answer));
+  if(ok && !chatHistory.empty() && chatHistory.back().role=="assistant")answer=String(chatHistory.back().content);
+  if(!ok){answer=uiErrorText(lastError.length()?lastError:String("Request failed"));
+    camDailyLog.event("web_ask","failed",question.length(),cfg.currentSession);
+    debugWeb.send(502,"text/plain; charset=utf-8",answer);return;}
+  debugWeb.send(200,"text/plain; charset=utf-8",makeDisplaySafe(answer));
 }
 
 static void debugWebSendContext() {
@@ -13729,12 +14029,12 @@ static void debugWebSendModels() {
   // switch either without a round trip.
   String out;
   out += "<div class='slot'><b>当前</b>" +
-         (cfg.llmProviderName.length() ? cfg.llmProviderName : String("(custom)")) +
-         " / " + cfg.llmModelId + "</div>";
+         camHtmlEscape(cfg.llmProviderName.length() ? cfg.llmProviderName : String("(custom)")) +
+         " / " + camHtmlEscape(cfg.llmModelId) + "</div>";
   out += "<div class='slot'><b>Provider</b>";
   for (size_t i = 0; i < providerProfiles.size(); ++i) {
     out += (int(i) == int(activeProviderProfileIndex) ? " [" : " ") +
-           providerProfiles[i].name +
+           camHtmlEscape(providerProfiles[i].name) +
            (int(i) == int(activeProviderProfileIndex) ? "] " : " ");
   }
   out += "</div><div class='slot'><b>Models</b>";
@@ -13748,6 +14048,26 @@ static void debugWebSendModels() {
 
 static void startDebugWebServer() {
   if (debugWebRunning) return;
+  char password[17];snprintf(password,sizeof(password),"%08lx%08lx",(unsigned long)esp_random(),(unsigned long)esp_random());
+  debugWebPassword=password;
+  static bool authInstalled=false;
+  if(!authInstalled) {
+    const char* headers[]={"Origin","Sec-Fetch-Site"};debugWeb.collectHeaders(headers,2);
+    debugWeb.addMiddleware([](WebServer& server,Middleware::Callback next)->bool {
+      server.sendHeader("Cache-Control","no-store");
+      if(!debugWebPassword.length() || !server.authenticate("cam",debugWebPassword.c_str())) {
+        server.requestAuthentication(DIGEST_AUTH,"CAM","Authentication required");return true;
+      }
+      if(server.method()!=HTTP_GET && server.method()!=HTTP_HEAD) {
+        const String origin=server.header("Origin");
+        if(server.header("Sec-Fetch-Site")=="cross-site" || (origin.length() && origin!=String("http://")+server.hostHeader())) {
+          server.send(403,"text/plain","Cross-origin request rejected");return true;
+        }
+      }
+      return next();
+    });
+    authInstalled=true;
+  }
   debugWeb.on("/", HTTP_GET, []() {
     debugWeb.send_P(200, "text/html; charset=utf-8", DEBUG_PAGE);
   });
@@ -13902,6 +14222,7 @@ static void startDebugWebServer() {
     addCurrentProviderModelOnly(id);
     ensureProviderModels(*provider);
     saveRuntimeConfig();
+    if(!camProfileListsSavedOk){debugWeb.send(500,"text/plain; charset=utf-8","模型写入未通过校验，请检查NVS空间后重试");return;}
     Serial.printf("[WebUI] model added to %s: %s\n", provider->name.c_str(), id.c_str());
     debugWeb.send(200, "text/plain; charset=utf-8",
                   "已为 " + provider->name + " 添加模型：" + id);
@@ -14078,6 +14399,14 @@ static void startDebugWebServer() {
                   "已删除 " + ssid + (hadProfile ? "（配置）" : "") +
                       (hadMap ? "（密码绑定）" : ""));
   });
+  debugWeb.on("/api/asr/xfyun",HTTP_POST,[](){
+    if(recording || stoppingRecording || asrSessionActive || appState==AppState::Thinking){debugWeb.send(409,"text/plain; charset=utf-8","ASR 忙，请结束录音后配置");return;}
+    String id=debugWeb.arg("appid"),key=debugWeb.arg("apikey");id.trim();key.trim();
+    if(!id.length() || id.length()>64 || !key.length() || key.length()>256 || id.indexOf('\n')>=0 || id.indexOf('\r')>=0 || key.indexOf('\n')>=0 || key.indexOf('\r')>=0){debugWeb.send(400,"text/plain; charset=utf-8","讯飞 1.0 需要 AppID 和 APIKey");return;}
+    cancelServiceProbe();cfg.xfyunAppId=id;cfg.xfyunApiKey=key;cfg.asrProvider=AsrProvider::Xfyun;saveRuntimeConfig();
+    camDailyLog.event("config","xfyun1_saved");
+    debugWeb.send(200,"text/plain; charset=utf-8","已保存讯飞 1.0 AppID / APIKey，未回显凭据");
+  });
   debugWeb.on("/api/ask", HTTP_POST, debugWebAsk);
   debugWeb.on("/api/context", HTTP_GET, debugWebSendContext);
   debugWeb.on("/api/sessions", HTTP_GET, debugWebSendSessions);
@@ -14102,13 +14431,14 @@ static void startDebugWebServer() {
   });
   debugWeb.begin();
   debugWebRunning = true;
+  Serial.printf("[WebUI] user=cam temporary_password=%s (changes on each enable)\n",debugWebPassword.c_str());
   Serial.printf("[WebUI] http://%s/\n", WiFi.localIP().toString().c_str());
 }
 
 static void stopDebugWebServer() {
   if (!debugWebRunning) return;
   debugWeb.stop();
-  debugWebRunning = false;
+  debugWebRunning = false;debugWebPassword="";
   Serial.println("[WebUI] stopped");
 }
 
@@ -14210,6 +14540,7 @@ static void handleButtonA(bool click, bool longPress, bool repeat, bool released
     if (longPress && !recording && !cfg.clockMode) {
       asrAppendMode = composingQuestion;
       recordingReleaseKey = 'A';
+      recordingReleaseBaseline=buttonReleases[0].load(std::memory_order_acquire);recordingReleaseWatch=true;recordingStopRequested=false;
       startRecordingWithLanguage(cfg.asrEnglishMode);
     } else if (released && recording && recordingReleaseKey == 'A') {
       stopRecordingAndAnswer();
@@ -14496,6 +14827,7 @@ static void handleButtonB(bool click, bool longPress, bool repeat, bool released
     if ((longPress || repeat) && composingQuestion && !recording) {
       asrAppendMode = true;
       recordingReleaseKey = 'B';
+      recordingReleaseBaseline=buttonReleases[1].load(std::memory_order_acquire);recordingReleaseWatch=true;recordingStopRequested=false;
       startRecordingWithLanguage(!cfg.asrEnglishMode);
       return;
     }
@@ -14559,6 +14891,9 @@ static void handleButtonC(bool click, bool longPress, bool repeat, bool released
   }
   if (uiPage == UiPage::Page1) {
     if (cfg.clockMode) return;
+    if(click && camVoiceOnlyQuestion && !composingQuestion && appState!=AppState::Thinking && appState!=AppState::Recognizing) {
+      camVoiceOnlyQuestion=false;camQuestionReadyForVoice=false;drawPage1();return;
+    }
     bool continueErasing=false;
     if(draftClearConfirm) {
       draftClearConfirm=false;draftEraseGesture.reset();continueErasing=true;
@@ -14566,12 +14901,18 @@ static void handleButtonC(bool click, bool longPress, bool repeat, bool released
     }
     if(click && !continueErasing && appState!=AppState::Thinking && appState!=AppState::Recognizing &&
        draftEraseGesture.click(millis(),buttonUiGeneration.load(),composingQuestion)) {
-      if(!pendingSegments.empty()) {
-        draftClearConfirm=true;drawPage1Footer(draftEditFooter());
+      if(draftEraseBeforeCount) {
+        if(pendingSegments.size()<draftEraseBeforeCount)pendingSegments.push_back(draftEraseBefore);
+        else pendingSegments.back()=draftEraseBefore;
+        composingQuestion=true;rebuildPendingQuestionFromSegments();transcript=pendingQuestion;
+        draftClearConfirm=true;markChatLinesDirty();drawChatWindow(true);drawPage1Footer(draftEditFooter());
       }
       return;
     }
 
+    if(composingQuestion && (longPress || repeat)) {
+      draftEraseGesture.reset();return; // Holding erase must never scroll history or deselect a photo.
+    }
     if ((longPress || (click && pendingSegments.empty())) && camPhoto.confirmed) {
       if(appState==AppState::Thinking || appState==AppState::Recognizing)return;
       camRemoveQuestionPhoto(camQuestionPhotoCount()-1); applyChatLayout(); markChatLinesDirty(); drawPage1();
@@ -14595,6 +14936,7 @@ static void handleButtonC(bool click, bool longPress, bool repeat, bool released
       return;
     }
     if (click && composingQuestion && !recording) {
+      draftEraseBeforeCount=pendingSegments.size();draftEraseBefore=pendingSegments.empty()?String():pendingSegments.back();
       camEraseDraftCharacter(pendingSegments);
       asrBestTranscript = "";
       asrStableTranscript = "";
@@ -14607,7 +14949,8 @@ static void handleButtonC(bool click, bool longPress, bool repeat, bool released
         appState = AppState::Idle;
         chatAutoScrollBottom = true;
         markChatLinesDirty();
-        drawPage1();
+        drawChatWindow(true);
+        drawPage1Footer(draftEditFooter());
       } else {
         rebuildPendingQuestionFromSegments();
         chatAutoScrollBottom = true;
@@ -14737,10 +15080,13 @@ static void loadChatHistoryIntoPsram() {
 
 void setup() {
   camUiOwner=xTaskGetCurrentTaskHandle();
+  camHttpUiBegin();
   Serial.begin(115200);
   delay(1500);  // USB CDC re-enumeration wait
   Serial.println();
+  camDailyLog.begin(esp_random());
   Serial.println("ESP32-S3 CAM OV2640 voice assistant " + String(APP_VERSION));
+  camTlsMemoryBegin();
   Serial.printf("[BOOT] build=%s reset_reason=%d\n", APP_BUILD_DATE, int(esp_reset_reason()));
 
   loadRuntimeConfig();
@@ -14778,12 +15124,9 @@ void setup() {
   applyChatLayout();
   lastInteractionAt = millis();
 
-  if (!initMic()) {
-    setState(AppState::Error, "I2S mic init failed");
-    return;
-  }
-
-  runHardwareSelfTest();
+  const bool bootMicReady=initMic();
+  if(bootMicReady)runHardwareSelfTest();
+  else Serial.println("[I2S] unavailable; continuing startup; recording will retry initialization");
 
   // Auto-connect WiFi on boot (non-blocking if no saved credentials)
   // Identity of this power-up, so a cached service verdict from an earlier boot
@@ -14843,9 +15186,18 @@ void setup() {
   drawPage1();
 #endif
   startButtonSampler();
+  camUsbBegin();
+  if(!bootMicReady)setState(AppState::Error,uiText("麦克风未就绪，录音时重试","Microphone unavailable; retry on recording","Microphone unavailable; retry on recording"));
 }
 
 void loop() {
+  camUsbTick();
+  if(camUsbActive) {
+    pollSerial();ButtonEvent event;
+    for(unsigned n=0;buttonEvents && n<16 && xQueueReceive(buttonEvents,&event,0)==pdTRUE;++n)
+      if(event.generation==buttonUiGeneration.load() && event.key==0 && (event.flags&1))camUsbExit=true;
+    delay(2);return;
+  }
   if (asrSessionActive || asrConnected) {
     pollAsrSocket();
   }
@@ -14853,9 +15205,21 @@ void loop() {
   pollSerial();
   pollButtons();
   serviceMonitorTick();
-  camSdHotplugTick();
-  camMediaIndexWarmTick();
+  const bool scrollBusy=chatScrollHoldDir!=0 || chatScrollPixels!=chatScrollTargetPixels || millis()-lastInteractionAt<500;
+  if(!scrollBusy){camSdHotplugTick();camMediaIndexWarmTick();camPhotoIdleWarmTick();if(!recording && !stoppingRecording && !camPhotoUiActive() && appState!=AppState::Thinking)camRefreshSdUsage();}
+  camDailyLog.tick(camSdReady,!scrollBusy && millis()-lastInteractionAt>=1500 && !recording && !stoppingRecording && !asrSessionActive && !camPhotoUiActive() && appState!=AppState::Thinking);
+  static uint32_t logHeartbeat=0;
+  if(millis()-logHeartbeat>=60000){logHeartbeat=millis();camDailyLog.event("health","heartbeat",WiFi.status()==WL_CONNECTED,ESP.getFreeHeap(),heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));}
   if (camPhotoUiActive()) { camAlbumTick(); camVideoTick(); camPreviewTick(); delay(1); return; }
+  static uint32_t marqueeTick=0;
+  // Registered strips, rather than an expiring activity hint, own animation.
+  // A slow frame or network wait must not permanently stop a long diagnostic.
+  if(!screenSleeping && !recording && !stoppingRecording && !camHttpUiActive && chatScrollHoldDir==0 && chatScrollPixels==chatScrollTargetPixels && millis()-lastInteractionAt>=200 && camMarqueeFrameDue(millis(),marqueeTick)) {
+    if(uiPage==UiPage::Info && camInfoReady)camMarqueeTick(camInfoSprite,0);
+    else if(uiPage==UiPage::Page2 && menuRootReady)camMarqueeTick(menuRootSprite,0);
+    else if(uiPage==UiPage::Page1 && !cfg.clockMode && footerSpriteReady)camMarqueeTick(footerSprite,202);
+    else if(uiPage==UiPage::Page1 && cfg.clockMode && clockSpriteReady)camMarqueeTick(clockSprite,0);
+  }
   updateChatScrollAnimation();
   updateWakeFeedback();
   updateScreenSleep();
@@ -14865,7 +15229,7 @@ void loop() {
   if (millis() - lastTimeRefresh >= 1000 && !recording && !screenSleeping
       && uiPage == UiPage::Page1 &&
       (appState == AppState::Idle || appState == AppState::Offline || appState == AppState::Showing ||
-       appState == AppState::Thinking)) {
+       appState == AppState::Thinking || appState == AppState::Error)) {
     lastTimeRefresh = millis();
 
     // Retry NTP if time not yet synced
@@ -14892,6 +15256,8 @@ void loop() {
   }
 
   if (recording) {
+    camWatchRecordingRelease();
+    if(recordingStopRequested){stopRecordingAndAnswer();return;}
     if (millis() - recordStartedAt >= camAsrLiveBodyLimitMs(cfg.asrProvider==AsrProvider::CustomIat,MAX_RECORD_SECONDS,ASR_TAIL_CAPTURE_MS)) {
       stopRecordingAndAnswer();
       return;

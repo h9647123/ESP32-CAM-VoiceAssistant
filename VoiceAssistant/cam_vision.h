@@ -145,6 +145,7 @@ static bool camVisionOnce(size_t assistantIndex, bool stream, bool& retryable) {
   Serial.printf("[CAM-VISION] model=%s stream=%d images=%u JPEG=%u request=%u detail=%s\n",
       cfg.llmModelId.c_str(), stream, unsigned(count), unsigned(jpegBytes), unsigned(upload.size()), camVisionDetail.c_str());
   const int code = camRunHttpWithUi([&](){return http.sendRequest("POST", &upload, upload.size());},true);
+  camDailyLog.event("vision","http",uint32_t(code),upload.emitted(),upload.size());
   if (upload.failed()) {
     http.end(); lastError = camVisionCancelRequested?uiText("已取消，草稿已保留","Cancelled; draft retained","Cancelled; draft retained"):uiText("图片读取失败，请检查TF卡","JPEG source read failed; check TF","JPEG source read failed; check TF"); return false;
   }

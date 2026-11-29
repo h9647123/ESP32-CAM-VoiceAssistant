@@ -48,7 +48,7 @@ details.sec>.body{padding:0 12px 12px}
   <div class="card"><div id="status">加载中…</div></div>
   <div class="card">
     <label>询问</label>
-    <input id="q" type="text" placeholder="问点什么…">
+    <textarea id="q" rows="5" placeholder="问点什么…（最多 16384 UTF-8 字节）"></textarea>
     <button onclick="ask()">发送</button>
     <pre id="ans"></pre>
   </div>
@@ -67,9 +67,14 @@ details.sec>.body{padding:0 12px 12px}
 </div>
 
 <div class="panel" id="p-cfg">
+  <details class="sec"><summary>讯飞 1.0 RTASR</summary><div class="body">
+    <label>AppID（必填，不能只填 APIKey）</label><input id="xfyun1_appid" type="text" autocomplete="off">
+    <label>APIKey</label><input id="xfyun1_key" type="password" autocomplete="new-password">
+    <button onclick="saveXfyun1()">保存并切换讯飞 1.0</button><pre id="xfyun1_result"></pre>
+  </div></details>
   <details class="sec" open><summary>Wi-Fi 网络</summary><div class="body">
     <label>当前</label><div class="slot" id="wifinow">-</div>
-    <label>SSID</label><input id="w_ssid" type="text" placeholder="例如 2-2-303">
+    <label>SSID</label><input id="w_ssid" type="text" placeholder="例如 example-network">
     <label>密码（留空则用已绑定的预设槽）</label><input id="w_pw" type="text">
     <button onclick="joinWifi()">连接</button>
     <div id="wres"></div>
@@ -199,13 +204,13 @@ async function models(){let h=await get('/api/models');$('models').innerHTML=h;
  // the current value and falls back to the first option.
  if(curProv&&!provs.includes(curProv))provs.unshift(curProv);
  if(curModel&&!mdls.includes(curModel))mdls.unshift(curModel);
- $('prov').innerHTML=provs.map(n=>`<option>${n}</option>`).join('');
- $('mdl').innerHTML=mdls.map(n=>`<option>${n}</option>`).join('');
+ $('prov').replaceChildren(...provs.map(n=>new Option(n,n)));
+ $('mdl').replaceChildren(...mdls.map(n=>new Option(n,n)));
  if(curProv)$('prov').value=curProv;
  if(curModel)$('mdl').value=curModel;
  // Same lists feed the delete pickers.
- $('d_prov').innerHTML=provs.map(n=>`<option>${n}</option>`).join('');
- $('d_mdl').innerHTML=mdls.map(n=>`<option>${n}</option>`).join('');}
+ $('d_prov').replaceChildren(...provs.map(n=>new Option(n,n)));
+ $('d_mdl').replaceChildren(...mdls.map(n=>new Option(n,n)));}
 async function settings(){let t=await get('/api/settings');let o={};
  t.split('\n').forEach(l=>{let i=l.indexOf('=');if(i>0)o[l.slice(0,i)]=l.slice(i+1);});
  if(o.brightness!==undefined)$('s_bright').value=o.brightness;
@@ -256,12 +261,16 @@ async function switchSess(){alert(await post('/api/session',{session:$('sess').v
  status();sessions();ctx();settings();}
 async function clearCtx(){if(!confirm('确定清空当前会话的全部上下文？此操作不可撤销。'))return;
  alert(await post('/api/clearchat',{}));status();sessions();ctx();}
-async function ask(){let b=$('ans');b.textContent='思考中…';
- try{b.textContent=await post('/api/ask',{q:$('q').value});}catch(e){b.textContent='请求失败';}
+async function saveXfyun1(){
+ $('xfyun1_result').textContent=await post('/api/asr/xfyun',{appid:$('xfyun1_appid').value,apikey:$('xfyun1_key').value});
+ $('xfyun1_key').value='';status();
+}
+async function ask(){let b=$('ans');if(new TextEncoder().encode($('q').value).length>16384){b.textContent='问题过长，最多 16384 UTF-8 字节，请缩短后发送';return;}b.textContent='思考中…';
+ try{let r=await fetch('/api/ask',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({q:$('q').value})});b.textContent=(r.ok?'':'请求失败：\n')+await r.text();}catch(e){b.textContent='连接中断，请查看板端状态';}
  ctx();}
 function fillSlots(){let a='',b='',c='';
  for(let i=1;i<=8;i++){a+=`<option>${i}</option>`;b+=`<option>${i}</option>`;}
- for(let i=1;i<=5;i++){c+=`<option>${i}</option>`;}
+ for(let i=1;i<=10;i++){c+=`<option>${i}</option>`;}
  $('slot').innerHTML=a;$('mslot').innerHTML=b;$('sess').innerHTML=c;}
 fillSlots();status();slots();sessions();models();settings();ctx();
 setInterval(status,10000);

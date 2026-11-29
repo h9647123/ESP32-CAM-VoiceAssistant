@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$BuildPath = '',
     [string]$OutputPath = '',
     [int]$Jobs = 4,
@@ -10,7 +10,7 @@ if (-not $BuildPath) { $BuildPath = Join-Path $projectRoot '.build-draft2' }
 if (-not $OutputPath) { $OutputPath = Join-Path $projectRoot 'validation\20261001-draft2\firmware' }
 $validationPath = Split-Path -Parent $OutputPath
 New-Item -ItemType Directory -Path $validationPath -Force | Out-Null
-$fqbn = 'esp32:esp32:esp32s3:PartitionScheme=huge_app,PSRAM=opi,FlashSize=16M,USBMode=hwcdc,CDCOnBoot=default'
+$fqbn = 'esp32:esp32:esp32s3:PartitionScheme=huge_app,PSRAM=opi,FlashSize=16M,USBMode=default,CDCOnBoot=default'
 if ($UsbCdcOnBoot) { $fqbn = $fqbn.Replace('CDCOnBoot=default', 'CDCOnBoot=cdc') }
 $cli = (Get-Command arduino-cli.exe -ErrorAction Stop).Source
 $sketch = Join-Path $projectRoot 'VoiceAssistant'

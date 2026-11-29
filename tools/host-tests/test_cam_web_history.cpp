@@ -16,6 +16,7 @@ using PsramString=String;
 struct CamChatImage{String path;size_t bytes;};
 struct ChatMsg{String role;PsramString content;std::vector<CamChatImage> images;PsramString webEvidence,webTrace;size_t diskEnd=0;uint32_t thinkingMs=0;bool thinkingTimed=false,thinkingComplete=false,thinkingActive=false;};
 static std::vector<ChatMsg> chatHistory;
+static constexpr size_t CAM_CONTEXT_IMAGE_LIMIT=6;
 static size_t chatHistoryBytes=0,chatHistoryPrefixBytes=0;
 static bool chatHistoryReadIncomplete=false;
 static bool camValidationMode=false,chatStorageNotice=false,chatHistoryUnsaved=false;
@@ -141,6 +142,35 @@ int main(){
  assert(chatHistory.back().content==thought&&*files[chatHistoryPath()]==longArchive);
  assert(camWebMessageContext(chatHistory.back(),false)=="FINAL-LONG-THOUGHT-END");
  std::cout<<"PASS: single 70KB reasoning record loads across 32KB window and saves byte-identically; display fold preserves final text and archive\n";
+ {auto saved=chatHistory;size_t bytes=chatHistoryBytes;
+  chatHistory.clear();chatHistoryBytes=0;
+  String longPrompt=String(std::string(12000,'q'))+"END-CURRENT-PROMPT";
+  addChatMessage("user","photo question",false);chatHistory.back().images.push_back({"/photo/fixture.jpg",123});
+  addChatMessage("assistant",String(std::string(9000,'a')),false);
+  addChatMessage("user",longPrompt,false);addChatMessage("assistant","",false);
+  String body=buildLlmRequestBodyBudget(chatHistory.size()-1,true,"",8192,true);
+  JsonDocument check;assert(!deserializeJson(check,body));bool complete=false,photoRetained=false;
+  for(JsonObjectConst m:check["messages"].as<JsonArrayConst>())if(m["role"]=="user") {
+    complete=complete || m["content"].as<String>()==longPrompt;
+    photoRetained=photoRetained || (m["_cam_history_index"].is<size_t>() && m["_cam_history_index"].as<size_t>()==0);
+  }
+  assert(complete&&photoRetained);chatHistory=std::move(saved);chatHistoryBytes=bytes;
+  std::cout<<"PASS: 12KB required Web/image question and prior photo anchor survive 9KB intervening answer and 8KB optional-history budget\n";
+  auto prior=chatHistory;size_t priorBytes=chatHistoryBytes;chatHistory.clear();chatHistoryBytes=0;
+  String actualSize;for(int i=0;i<1613;++i)actualSize+="问";
+  assert(actualSize.length()==4839);
+  addChatMessage("user","original photo question",false);chatHistory.back().images.push_back({"/photo/fixture.jpg",123});
+  addChatMessage("assistant",String(std::string(9000,'a')),false);
+  addChatMessage("user",actualSize,false);addChatMessage("assistant","",false);
+  String actualBody=buildLlmRequestBodyBudget(chatHistory.size()-1,true,"",8192,true);
+  JsonDocument actual;assert(!deserializeJson(actual,actualBody));bool exact=false,anchor=false;
+  for(JsonObjectConst m:actual["messages"].as<JsonArrayConst>())if(m["role"]=="user"){
+    exact=exact || m["content"].as<String>()==actualSize;
+    anchor=anchor || (m["_cam_history_index"].is<size_t>()&&m["_cam_history_index"].as<size_t>()==0);
+  }
+  assert(exact&&anchor);chatHistory=std::move(prior);chatHistoryBytes=priorBytes;
+  std::cout<<"PASS: 1613 Chinese characters (4839 UTF-8 bytes) remain exact with prior photo and 9KB intervening answer\n";
+ }
  // A malformed row is evidence, not permission to silently drop it on save.
  *files[chatHistoryPath()]+="{broken}\n";
  String damaged=*files[chatHistoryPath()];loadChatHistory();assert(chatHistoryReadIncomplete);

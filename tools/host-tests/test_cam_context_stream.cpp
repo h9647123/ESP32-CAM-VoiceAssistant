@@ -5,6 +5,7 @@
 #include "Arduino.h"
 #include "cam_rich_state.h"
 #include "cam_stream_reveal.h"
+#include "cam_json_config.h"
 #include <ArduinoJson.h>
 #include "cam_jpeg_stream.h"
 #include "cam_vision_policy.h"
@@ -15,14 +16,15 @@
 struct SerialMock {template<class... Args>void printf(const char*,Args...){} void println(const char*){}} Serial;
 static constexpr unsigned MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2;
 static bool psramFound(){return true;}
-static void* heap_caps_malloc(size_t n,unsigned){return malloc(n);}
+static bool failPsram=false;
+static void* heap_caps_malloc(size_t n,unsigned){return failPsram&&n>8192?nullptr:malloc(n);}
 #include "cam_psram_under_test.h"
 struct HostJsonAllocator:ArduinoJson::Allocator {
  void* allocate(size_t n)override{return malloc(n);}void deallocate(void*p)override{free(p);}void* reallocate(void*p,size_t n)override{return realloc(p,n);}
 }camJsonAllocator;
 #include "cam_context_under_test.h"
 static String lastError,camVisionDetail="low";
-struct Config {bool enableThinking=true,showThinking=true,clockMode=false;size_t llmContextMaxBytes=8192;} cfg;
+struct Config {uint8_t deepseekThinkingLevel=2;bool enableThinking=true,showThinking=true,clockMode=false;size_t llmContextMaxBytes=8192;} cfg;
 static size_t omitBefore=0;
 static String buildLlmRequestBodyBudget(size_t assistantIndex,bool stream,const String&,size_t,bool){
  JsonDocument doc;doc["model"]="fixture-model";doc["stream"]=stream;
@@ -56,12 +58,15 @@ static void drawChatWindow(bool){}
 static void drawPage1Footer(const String&){}
 static void camShowLlmPhase(unsigned,uint32_t){}
 static void updateChatMessageContent(size_t i,const String& content,bool=true){if(i<chatHistory.size())chatHistory[i].content=content;}
+static bool camStorePsramMessage(size_t i,const PsramString& content,bool=true){if(i>=chatHistory.size())return false;chatHistory[i].content=content;return true;}
 static String truncateUtf8ToBytes(const String& text,size_t count){count=min(count,text.length());while(count<text.length()&&count&&(uint8_t(text[count])&0xc0)==0x80)--count;return text.substring(0,count);}
 #include "cam_think_helpers_under_test.h"
 #include "cam_sse_under_test.h"
 static void feed(LlmSseSink& sink,const char* key,const String& text){JsonDocument d;d["choices"][0]["delta"][key]=text;String line;serializeJson(d,line);line="data: "+line+"\n\n";sink.write((const uint8_t*)line.data(),line.size());}
 int main(int argc,char**argv){
  std::ofstream output(argv[1]);
+ {PsramString rich(" \n\3gray\3 final \n");rich.trim();assert(rich.c_str()[0]==3&&rich.endsWith(" final"));}
+
  for(size_t groups:{1,2,3}){
   chatHistory.clear();SD_MMC.files.clear();
   for(size_t g=0;g<groups;++g){ChatMsg user;user.role="user";user.content="Question "+String(g)+" quote: \" 中文 \\";
@@ -94,12 +99,16 @@ int main(int argc,char**argv){
  assert(!camVisionMayRetryResponse(true,-3,false,false));assert(!camVisionMayRetryResponse(false,-5,false,false));assert(!camVisionMayRetryResponse(false,-3,true,false));assert(!camVisionMayRetryResponse(false,-3,false,true));assert(camVisionMayRetryResponse(false,-3,false,false));
  chatHistory={{"user","long reasoning",{}},{"assistant","",{}}};chatLinesDirty=true;
  {LlmSseSink sink(1);for(int i=0;i<1500;++i){feed(sink,"reasoning_content",String(std::string(1024,'r')));assert(sink.answer().size()<=8192);assert(!sink.failed());}
-  feed(sink,"content","最终答案：a∈(-∞,-1]。\n");const char* done="data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";sink.write((const uint8_t*)done,strlen(done));sink.finish();assert(sink.done());assert(!sink.truncated());assert(!sink.failed());assert(sink.answer().find("最终答案")!=String::npos);assert(maxTailBytes<=771);}
+  feed(sink,"content","最终答案：a∈(-∞,-1]。\n");const char* done="data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";sink.write((const uint8_t*)done,strlen(done));sink.finish();assert(sink.done());assert(!sink.truncated());assert(!sink.failed());assert(sink.answer().find("最终答案")!=String::npos);assert(maxTailBytes<=771);assert(sink.answer().length()>65535&&chatHistory[1].content.length()==sink.answer().length());}
  {cfg.showThinking=false;LlmSseSink sink(1);for(int i=0;i<100;++i)feed(sink,"reasoning_content",String(std::string(1024,'r')));assert(sink.answer().empty());feed(sink,"content","Final");sink.finish();assert(sink.answer()=="Final");assert(chatHistory[1].thinkingTimed&&chatHistory[1].thinkingComplete&&chatHistory[1].thinkingMs>0);}
  {cfg.showThinking=true;LlmSseSink sink(1);for(int i=0;i<20;++i)feed(sink,"reasoning_content",String(i)+":"+String(std::string(512,'r'))+"\n");
   feed(sink,"content","Final after 20 segments");sink.finish();assert(sink.answer().indexOf("0:")>=0&&sink.answer().indexOf("19:")>=0&&sink.answer().indexOf("Final after")>=0);}
  {cfg.showThinking=true;LlmSseSink sink(1);for(int i=0;i<800&&!sink.done();++i)feed(sink,"content",String(std::string(128,'x')));assert(sink.done());assert(sink.outputLimited());assert(sink.answer().length()<=49152);}
  {LlmSseSink sink(1);feed(sink,"content","<think>");for(int i=0;i<1000;++i){feed(sink,"content",String(std::string(1024,'t')));assert(sink.answer().length()<=8192);assert(!sink.truncated());}
   feed(sink,"content","</think>Final answer after inline reasoning.");sink.finish();assert(!sink.truncated());assert(sink.answer().find("Final answer after inline reasoning.")!=String::npos);}
+ {chatHistory={{"user","allocation fault",{}},{"assistant","prior preserved",{}}};LlmSseSink sink(1);
+  for(int i=0;i<30;++i)feed(sink,"reasoning_content",String(std::string(1024,'r')));
+  feed(sink,"content","Final");failPsram=true;sink.finish();failPsram=false;
+  assert(sink.memoryFailed()&&sink.failed());assert(chatHistory[1].content=="prior preserved");}
  std::cout<<"context_round_trip_and_long_reasoning_parser_passed\n";
 }
